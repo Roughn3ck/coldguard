@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "coldguard"
+version = "0.2.0"
+description = "Coldguard — local-first password vault"
+requires-python = ">=3.12"
+dependencies = [
+    "argon2-cffi==25.1.0",
+    "argon2-cffi-bindings==26.2.0",
+    "cffi==2.1.1",
+    "cryptography==41.0.7",
+    "pycparser==3.12",
+]
+
+[project.scripts]
+coldguard = "coldguard.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
