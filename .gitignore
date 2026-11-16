@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.venv/
+*.db
+vault.dat
+vault.dat.*
+*.log
+.DS_Store
