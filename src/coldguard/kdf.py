@@ -20,6 +20,24 @@ DEFAULT_T: Final = 3
 DEFAULT_P: Final = 4
 
 
+def validate_params(m_kib: int, t: int, p: int, *, strict: bool = False) -> None:
+    """Validate Argon2id cost parameters.
+
+    ``strict=True`` enforces the production defaults as minimums.  This is
+    used when a vault is created with the default parameter profile.
+    ``strict=False`` enforces the format-approved test floor (8 MiB memory,
+    at least one iteration and one lane) and is used when unlocking or
+    when the caller has explicitly requested non-default parameters.
+    """
+    if strict:
+        min_m, min_t, min_p = DEFAULT_M_KIB, DEFAULT_T, DEFAULT_P
+    else:
+        min_m, min_t, min_p = 8 * 1024, 1, 1
+
+    if m_kib < min_m or t < min_t or p < min_p:
+        raise ValueError("KDF parameters below allowed minimum")
+
+
 def derive_kek(
     passphrase: bytes,
     salt: bytes,

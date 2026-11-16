@@ -104,6 +104,15 @@ def _derive_and_unlock(
     lock_fd: int,
 ) -> "Vault":
     """Derive KEK, unwrap DEK, decrypt body, and build a Vault object."""
+    try:
+        kdf.validate_params(
+            header.m_kib, header.t_iter, header.p_lanes, strict=False
+        )
+    except ValueError:
+        _release_lock(lock_fd)
+        time.sleep(FAIL_DELAY_SECONDS)
+        raise VaultError("wrong master password or corrupted vault") from None
+
     kek = kdf.derive_kek(
         passphrase,
         header.salt,
@@ -118,7 +127,7 @@ def _derive_and_unlock(
             dek, ciphertext, aad, header.cipher_id, nonce=header.body_nonce
         )
         payload = json.loads(plaintext.decode("utf-8"))
-    except (VaultError, keys.KeyError_, json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except (VaultError, keys.KeyError_, json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
         keys.zeroize(kek)
         _release_lock(lock_fd)
         time.sleep(FAIL_DELAY_SECONDS)
@@ -270,6 +279,10 @@ def create_vault(
     m_kib = params.get("m_kib", kdf.DEFAULT_M_KIB)
     t = params.get("t", kdf.DEFAULT_T)
     p = params.get("p", kdf.DEFAULT_P)
+
+    # Enforce the production defaults as minimums for default-created vaults;
+    # explicit parameter overrides are allowed down to the test floor.
+    kdf.validate_params(m_kib, t, p, strict=not params)
 
     salt = _random_salt()
     cipher_id = format.CIPHER_AES_256_GCM  # cryptography backend
