@@ -17,7 +17,7 @@ import tkinter as tk
 from pathlib import Path
 from typing import Any, Callable
 
-from . import VaultError, VaultLockedError, keys, vault
+from . import VaultError, VaultLockedError, harden, keys, vault
 
 # Reuse the CLI's clipboard-tool discovery and invocation; the UI never
 # reimplements the subprocess logic, and it never logs secret values.
@@ -358,7 +358,7 @@ class ColdguardApp:
             _copy_to_clipboard(self._clipboard_tool, password)
         except Exception as exc:
             keys.zeroize(secret)
-            logger.error("Clipboard copy failed: %s", exc)
+            logger.error("Clipboard copy failed: %s", type(exc).__name__)
             self._set_status("Clipboard copy failed")
             return
         finally:
@@ -1005,6 +1005,9 @@ class ColdguardApp:
 
 def main(argv: list[str] | None = None) -> int:
     import argparse
+
+    # Harden the process before any vault operation (MB-1).
+    harden.apply()
 
     parser = argparse.ArgumentParser(
         prog="coldguard-ui",

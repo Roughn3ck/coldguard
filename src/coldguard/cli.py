@@ -8,12 +8,10 @@ and passphrases are prompted with ``getpass`` or generated in-process.
 from __future__ import annotations
 
 import argparse
-import ctypes
 import datetime
 import getpass
 import hmac
 import os
-import resource
 import secrets
 import shutil
 import string
@@ -23,14 +21,11 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import VaultError, VaultLockedError, format, keys, kdf, vault
+from . import VaultError, VaultLockedError, format, harden, keys, kdf, vault
 
-# Linux prctl constants.
-PR_SET_DUMPABLE = 4
-PR_GET_DUMPABLE = 3
 
-# Hardening marker so `coldguard doctor` can verify the entry path ran.
-_HARDENING_ENV_VAR = "COLDGUARD_HARDENING_APPLIED"
+# Backward-compatible aliases for existing tests and consumers.
+_HARDENING_ENV_VAR = harden.HARDENING_ENV_VAR
 
 # Default password generator settings.
 _DEFAULT_PASSWORD_LENGTH = 24
@@ -179,33 +174,13 @@ _COMMON_PASSWORDS = frozenset(
 
 def _harden_process() -> None:
     """Disable core dumps and mark the process non-dumpable at startup."""
-    try:
-        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    except Exception:
-        # Best-effort; continue and report via doctor.
-        pass
-    try:
-        libc = ctypes.CDLL(None)
-        libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
-    except Exception:
-        # May not be available in some environments; doctor will report it.
-        pass
-    os.environ[_HARDENING_ENV_VAR] = "1"
+    harden.apply()
 
 
-def _dumpable_state() -> tuple[int | None, tuple[int, int]]:
+def _dumpable_state() -> tuple[int | None, tuple[int | None, int | None]]:
     """Return (dumpable_flag, (rlimit_core_soft, rlimit_core_hard))."""
-    dumpable: int | None = None
-    try:
-        libc = ctypes.CDLL(None)
-        dumpable = libc.prctl(PR_GET_DUMPABLE, 0, 0, 0, 0)
-    except Exception:
-        pass
-    try:
-        rlimit = resource.getrlimit(resource.RLIMIT_CORE)
-    except Exception:
-        rlimit = (None, None)
-    return dumpable, rlimit
+    state = harden.state()
+    return state["dumpable"], state["rlimit_core"]
 
 
 # ---------------------------------------------------------------------------
@@ -350,11 +325,11 @@ def _copy_to_clipboard(tool: str, text: str) -> None:
         proc = subprocess.run(
             ["xsel", "--clipboard", "--input"],
             input=data,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
         if proc.returncode != 0:
-            raise RuntimeError(proc.stderr.decode("utf-8", errors="replace"))
+            raise RuntimeError("xsel failed")
 
 
 def _clear_clipboard(tool: str) -> None:
@@ -707,13 +682,15 @@ def cmd_changepass(ns: argparse.Namespace) -> int:
 
 
 def cmd_doctor(ns: argparse.Namespace) -> int:
-    dumpable, rlimit = _dumpable_state()
+    state = harden.state()
+    dumpable = state["dumpable"]
+    rlimit = state["rlimit_core"]
     print("Coldguard doctor")
     print(f"  Python:        {sys.version.split()[0]}")
     print(f"  Executable:    {sys.executable}")
     print(f"  RLIMIT_CORE:   soft={rlimit[0]!r}, hard={rlimit[1]!r}")
     print(f"  dumpable flag: {dumpable!r} (want 0)")
-    print(f"  hardened:      {os.environ.get(_HARDENING_ENV_VAR, 'not set')}")
+    print(f"  hardened:      {state['hardened_env'] or 'not set'}")
 
     try:
         import cryptography
@@ -868,7 +845,7 @@ def main(argv: list[str] | None = None) -> int:
         argv = sys.argv[1:]
 
     # Harden the process before any vault operation (MB-1).
-    _harden_process()
+    harden.apply()
 
     # Defend against accidental secret exposure on the command line (MB-4).
     _check_no_cli_secrets(argv)

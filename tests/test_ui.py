@@ -11,7 +11,7 @@ import string
 
 import pytest
 
-from coldguard import keys
+from coldguard import harden, keys
 from coldguard.ui import (
     IdleTimer,
     Settings,
@@ -196,3 +196,37 @@ def test_idle_timer_zeroizes_secret_on_fire():
     clock[0] = 1.0
     timer.check()
     assert all(b == 0 for b in secret)
+
+
+# ---------------------------------------------------------------------------
+# Process hardening
+# ---------------------------------------------------------------------------
+
+
+def test_ui_main_calls_harden_apply(monkeypatch):
+    """M3.1: ui.main() must harden the process before starting Tk."""
+    import coldguard.ui as ui_module
+
+    applied = []
+    original_apply = harden.apply
+
+    def spy_apply():
+        applied.append(True)
+        return original_apply()
+
+    monkeypatch.setattr(ui_module.harden, "apply", spy_apply)
+
+    # --help exits via argparse before any Tk widgets are created, so this
+    # test stays headless-safe while still exercising the entry path.
+    with pytest.raises(SystemExit):
+        ui_module.main(["--help"])
+
+    assert applied, "ui.main() did not call harden.apply()"
+
+
+def test_harden_apply_disables_core_dumps_and_dumpable():
+    """M3.1: harden.apply() disables core dumps and marks the process non-dumpable."""
+    state = harden.apply()
+    assert state["dumpable"] == 0
+    assert state["rlimit_core"] == (0, 0)
+    assert state["hardened_env"] == "1"
