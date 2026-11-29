@@ -296,6 +296,46 @@ def test_cli_full_lifecycle(python, cli_env, tmp_dir):
     assert "kris" in combined
 
 
+def test_changepass_routes_through_vault_change_passphrase(tmp_dir, monkeypatch):
+    """MB-2: cmd_changepass must call the audited vault.change_passphrase, not reimplement it."""
+    from argparse import Namespace
+
+    from coldguard.cli import cmd_changepass
+
+    vault_path = tmp_dir / "vault.dat"
+    v = vault.create_vault(vault_path, PASSPHRASE.encode("utf-8"))
+    try:
+        v.save()
+    finally:
+        v.lock()
+
+    prompts = iter([PASSPHRASE, PASSPHRASE_NEW, PASSPHRASE_NEW])
+    monkeypatch.setattr("coldguard.cli.getpass.getpass", lambda _prompt: next(prompts))
+
+    original = vault.change_passphrase
+    calls = []
+
+    def spy(path, old, new):
+        calls.append((path, old, new))
+        original(path, old, new)
+
+    monkeypatch.setattr("coldguard.vault.change_passphrase", spy)
+
+    ns = Namespace(path=str(vault_path))
+    assert cmd_changepass(ns) == 0
+    assert len(calls) == 1
+    assert calls[0][0] == vault_path
+    assert calls[0][1] == PASSPHRASE.encode("utf-8")
+    assert calls[0][2] == PASSPHRASE_NEW.encode("utf-8")
+
+    # New passphrase must unlock the vault afterwards.
+    v_new = vault.unlock(vault_path, PASSPHRASE_NEW.encode("utf-8"))
+    try:
+        assert v_new.entries() == {"entries": []}
+    finally:
+        v_new.lock()
+
+
 # ---------------------------------------------------------------------------
 # Clipboard fallback
 # ---------------------------------------------------------------------------

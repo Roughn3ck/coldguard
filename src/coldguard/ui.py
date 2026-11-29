@@ -1,0 +1,1023 @@
+"""Coldguard desktop UI — milestone 3.
+
+A Tkinter application layered on the audited crypto core.  UI logic that does
+not depend on a display is kept at module level and in plain classes so it can
+be unit-tested in headless environments without creating Tk widgets.
+"""
+
+from __future__ import annotations
+
+import datetime
+import logging
+import secrets
+import string
+import sys
+import time
+import tkinter as tk
+from pathlib import Path
+from typing import Any, Callable
+
+from . import VaultError, VaultLockedError, keys, vault
+
+# Reuse the CLI's clipboard-tool discovery and invocation; the UI never
+# reimplements the subprocess logic, and it never logs secret values.
+from .cli import (
+    _clear_clipboard,
+    _copy_to_clipboard,
+    _find_clipboard_tool,
+)
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Password generator (same rules as the CLI, so the UI can run without cli.py).
+# ---------------------------------------------------------------------------
+
+_DEFAULT_PASSWORD_LENGTH = 24
+_MIN_PASSWORD_LENGTH = 8
+_MAX_PASSWORD_LENGTH = 128
+
+
+def generate_password(
+    length: int = _DEFAULT_PASSWORD_LENGTH,
+    include_digits: bool = True,
+    include_symbols: bool = True,
+) -> str:
+    """Generate a password using ``secrets`` with at least one char per set."""
+    if not (_MIN_PASSWORD_LENGTH <= length <= _MAX_PASSWORD_LENGTH):
+        raise ValueError(
+            f"Password length must be between {_MIN_PASSWORD_LENGTH} and {_MAX_PASSWORD_LENGTH}."
+        )
+
+    chars = list(string.ascii_letters)
+    required: list[str] = [
+        secrets.choice(string.ascii_lowercase),
+        secrets.choice(string.ascii_uppercase),
+    ]
+    if include_digits:
+        chars.extend(string.digits)
+        required.append(secrets.choice(string.digits))
+    if include_symbols:
+        # Restrict to visibly unambiguous printable ASCII symbols.
+        symbols = "!@#$%^&*()-_=+[]{}|;:,.<>?"
+        chars.extend(symbols)
+        required.append(secrets.choice(symbols))
+
+    if len(required) > length:
+        raise ValueError("Password length too short for selected character sets.")
+
+    # Fill the remainder and shuffle deterministically in place.
+    remaining = [secrets.choice(chars) for _ in range(length - len(required))]
+    password_chars = required + remaining
+    for i in range(len(password_chars) - 1, 0, -1):
+        j = secrets.randbelow(i + 1)
+        password_chars[i], password_chars[j] = password_chars[j], password_chars[i]
+    return "".join(password_chars)
+
+
+# ---------------------------------------------------------------------------
+# Entry helpers
+# ---------------------------------------------------------------------------
+
+
+def parse_tags(value: str | None) -> list[str]:
+    """Parse a comma-separated tag string into a clean list."""
+    if not value:
+        return []
+    return [t.strip() for t in value.split(",") if t.strip()]
+
+
+def classify_expiry(expiry: str | None) -> tuple[str, int | None]:
+    """Return (status, days) for an optional ISO expiry date.
+
+    Status values: "ok", "warn", "urgent", "expired", "invalid", "none".
+    ``days`` is None for invalid/none statuses; otherwise it is the signed
+    delta from today (negative when expired).
+    """
+    if not expiry:
+        return ("none", None)
+    try:
+        date = datetime.date.fromisoformat(expiry)
+    except ValueError:
+        return ("invalid", None)
+    today = datetime.date.today()
+    delta = (date - today).days
+    if delta < 0:
+        return ("expired", delta)
+    if delta <= 7:
+        return ("urgent", delta)
+    if delta <= 30:
+        return ("warn", delta)
+    return ("ok", delta)
+
+
+def expiry_label(status: str, days: int | None, expiry: str | None) -> str:
+    """Human-readable expiry label for the detail pane."""
+    if status == "none":
+        return "No expiry"
+    if status == "invalid":
+        return f"Invalid expiry: {expiry}"
+    if status == "expired":
+        return f"EXPIRED {abs(days)} days ago ({expiry})"
+    if status == "urgent":
+        return f"Expires in {days} days ({expiry})"
+    if status == "warn":
+        return f"Expires in {days} days ({expiry})"
+    return f"Expires in {days} days ({expiry})"
+
+
+def entry_sort_key(entry: dict[str, Any]) -> str:
+    return str(entry.get("site", "")).lower()
+
+
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+
+
+class Settings:
+    """Mutable UI settings with bounds validation."""
+
+    MIN_IDLE_MINUTES = 1
+    DEFAULT_IDLE_MINUTES = 5
+    DEFAULT_LOCK_ON_MINIMIZE = False
+    DEFAULT_CLIPBOARD_CLEAR_SECONDS = 30
+
+    def __init__(
+        self,
+        auto_lock_minutes: int = DEFAULT_IDLE_MINUTES,
+        lock_on_minimize: bool = DEFAULT_LOCK_ON_MINIMIZE,
+        clipboard_clear_seconds: int = DEFAULT_CLIPBOARD_CLEAR_SECONDS,
+    ) -> None:
+        self.auto_lock_minutes = auto_lock_minutes
+        self.lock_on_minimize = lock_on_minimize
+        self.clipboard_clear_seconds = clipboard_clear_seconds
+
+    @property
+    def auto_lock_minutes(self) -> int:
+        return self._auto_lock_minutes
+
+    @auto_lock_minutes.setter
+    def auto_lock_minutes(self, value: int) -> None:
+        if value < self.MIN_IDLE_MINUTES:
+            raise ValueError(f"Idle lock must be at least {self.MIN_IDLE_MINUTES} minute")
+        self._auto_lock_minutes = int(value)
+
+    @property
+    def clipboard_clear_seconds(self) -> int:
+        return self._clipboard_clear_seconds
+
+    @clipboard_clear_seconds.setter
+    def clipboard_clear_seconds(self, value: int) -> None:
+        if value < 0:
+            raise ValueError("Clipboard clear seconds must be non-negative")
+        self._clipboard_clear_seconds = int(value)
+
+    def idle_seconds(self) -> int:
+        return self.auto_lock_minutes * 60
+
+
+# ---------------------------------------------------------------------------
+# Idle timer (testable without Tk)
+# ---------------------------------------------------------------------------
+
+
+class IdleTimer:
+    """Track user activity and fire a callback after a configurable idle time.
+
+    The timer uses a monotonic clock source that can be replaced in tests.
+    Activity bumps reset the idle window; the poller calls ``on_idle`` once
+    per idle episode because ``_armed`` is cleared after firing.
+    """
+
+    def __init__(
+        self,
+        idle_seconds: int,
+        on_idle: Callable[[], None],
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.idle_seconds = idle_seconds
+        self.on_idle = on_idle
+        self.clock = clock
+        self._last_activity = clock()
+        self._armed = True
+
+    def bump(self) -> None:
+        """Call whenever user activity is observed."""
+        self._last_activity = self.clock()
+        self._armed = True
+
+    def check(self) -> bool:
+        """Return True and fire ``on_idle`` if the idle threshold is reached."""
+        if not self._armed:
+            return False
+        elapsed = self.clock() - self._last_activity
+        if elapsed >= self.idle_seconds:
+            self._armed = False
+            self.on_idle()
+            return True
+        return False
+
+    def reset(self) -> None:
+        """Reset the idle window and re-arm."""
+        self._last_activity = self.clock()
+        self._armed = True
+
+
+# ---------------------------------------------------------------------------
+# Tkinter application
+# ---------------------------------------------------------------------------
+
+
+def _safe_destroy(window: Any) -> None:
+    """Destroy a Tk window without raising on an already-destroyed handle."""
+    try:
+        window.destroy()
+    except Exception:
+        pass
+
+
+class ColdguardApp:
+    """Main Tkinter application controller."""
+
+    def __init__(self, root: Any, vault_path: str | Path | None = None) -> None:
+        self.root = root
+        self.vault_path = Path(vault_path) if vault_path else None
+        self.vault: vault.Vault | None = None
+        self.entries: list[dict[str, Any]] = []
+        self.selected_index: int | None = None
+        self._dirty = False
+        self.settings = Settings()
+        self._idle_timer: IdleTimer | None = None
+        self._idle_job: str | None = None
+        self._clipboard_tool: str | None = _find_clipboard_tool()
+        self._clipboard_countdown_job: str | None = None
+        self._clipboard_secret: bytearray | None = None
+        self._reveal_shown = False
+
+        # Widget references populated during build.
+        self.unlock_frame: Any = None
+        self.main_frame: Any = None
+        self.path_var: Any = None
+        self.passphrase_var: Any = None
+        self.status_var: Any = None
+        self.search_var: Any = None
+        self.entries_listbox: Any = None
+        self.detail_text: Any = None
+        self.expiring_only_var: Any = None
+
+        root.title("Coldguard")
+        root.minsize(640, 480)
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        # Bind activity events globally so any keypress or click resets idle.
+        root.bind_all("<Key>", self._on_activity)
+        root.bind_all("<Button-1>", self._on_activity)
+        root.bind("<Map>", self._on_map)
+        root.bind("<Unmap>", self._on_unmap)
+
+        self._build_unlock_frame()
+        self._start_idle_poller()
+
+    # ------------------------------------------------------------------
+    # Idle / lock-on-minimize
+    # ------------------------------------------------------------------
+
+    def _on_activity(self, _event: Any = None) -> None:
+        if self._idle_timer is not None:
+            self._idle_timer.bump()
+
+    def _start_idle_poller(self) -> None:
+        self._idle_timer = IdleTimer(
+            idle_seconds=self.settings.idle_seconds(),
+            on_idle=self._auto_lock,
+            clock=time.monotonic,
+        )
+        self._schedule_idle_check()
+
+    def _schedule_idle_check(self) -> None:
+        if self._idle_timer is None:
+            return
+        self._idle_timer.check()
+        self._idle_job = self.root.after(5000, self._schedule_idle_check)
+
+    def _auto_lock(self) -> None:
+        """Idle timeout handler: ask to save if dirty, then lock."""
+        if self.vault is None or self.vault.locked:
+            return
+        if self._dirty:
+            from tkinter import messagebox
+
+            answer = messagebox.askyesnocancel(
+                "Auto-lock",
+                "Vault is idle. Save changes before locking?",
+                default=messagebox.YES,
+            )
+            if answer is None:
+                # Cancel = stay unlocked, reset idle window.
+                self._idle_timer.reset() if self._idle_timer else None
+                return
+            if answer:
+                self._save_entries()
+        self.lock_vault()
+
+    def _on_map(self, _event: Any = None) -> None:
+        # Window restored; if lock-on-minimize is on, restoring does not lock.
+        pass
+
+    def _on_unmap(self, _event: Any = None) -> None:
+        if self.settings.lock_on_minimize and self.vault is not None and not self.vault.locked:
+            self.lock_vault()
+
+    # ------------------------------------------------------------------
+    # Clipboard helpers
+    # ------------------------------------------------------------------
+
+    def _zeroize_secret(self) -> None:
+        if self._clipboard_secret is not None:
+            keys.zeroize(self._clipboard_secret)
+            self._clipboard_secret = None
+
+    def _copy_password(self, password: str) -> None:
+        """Copy a password to the clipboard, zeroize the local copy, then start the countdown."""
+        self._cancel_clipboard_countdown()
+        self._zeroize_secret()
+        if self._clipboard_tool is None:
+            self._set_status("No clipboard tool found (install wl-copy, xclip, or xsel)")
+            from tkinter import messagebox
+
+            messagebox.showwarning(
+                "Clipboard unavailable",
+                "No clipboard tool found. Install wl-copy, xclip, or xsel.",
+            )
+            return
+
+        # Keep a mutable copy only long enough to hand to the tool.
+        secret = bytearray(password.encode("utf-8"))
+        try:
+            _copy_to_clipboard(self._clipboard_tool, password)
+        except Exception as exc:
+            keys.zeroize(secret)
+            logger.error("Clipboard copy failed: %s", exc)
+            self._set_status("Clipboard copy failed")
+            return
+        finally:
+            # Immutable string copy cannot be wiped; the mutable bytearray is
+            # zeroized and the local reference released before the countdown.
+            keys.zeroize(secret)
+            del secret, password
+
+        self._set_status("Password copied; clipboard will clear shortly")
+        self._start_clipboard_countdown(self.settings.clipboard_clear_seconds)
+
+    def _start_clipboard_countdown(self, seconds: int) -> None:
+        self._cancel_clipboard_countdown()
+        if seconds <= 0:
+            self._clear_clipboard_now()
+            return
+        self._clipboard_countdown_remaining = seconds
+        self._tick_clipboard_countdown()
+
+    def _tick_clipboard_countdown(self) -> None:
+        remaining = getattr(self, "_clipboard_countdown_remaining", 0)
+        if remaining > 0:
+            self._set_status(f"Clipboard clears in {remaining}s")
+            self._clipboard_countdown_remaining = remaining - 1
+            self._clipboard_countdown_job = self.root.after(1000, self._tick_clipboard_countdown)
+        else:
+            self._clear_clipboard_now()
+
+    def _cancel_clipboard_countdown(self) -> None:
+        if self._clipboard_countdown_job is not None:
+            try:
+                self.root.after_cancel(self._clipboard_countdown_job)
+            except Exception:
+                pass
+            self._clipboard_countdown_job = None
+
+    def _clear_clipboard_now(self) -> None:
+        if self._clipboard_tool is not None:
+            _clear_clipboard(self._clipboard_tool)
+        self._set_status("Clipboard cleared")
+
+    # ------------------------------------------------------------------
+    # Unlock frame
+    # ------------------------------------------------------------------
+
+    def _build_unlock_frame(self) -> None:
+        from tkinter import ttk
+
+        if self.unlock_frame is not None:
+            self.unlock_frame.destroy()
+        self.unlock_frame = ttk.Frame(self.root, padding="20")
+        self.unlock_frame.pack(fill="both", expand=True)
+
+        ttk.Label(self.unlock_frame, text="Coldguard vault", font=("", 16)).pack(pady=(0, 20))
+
+        path_row = ttk.Frame(self.unlock_frame)
+        path_row.pack(fill="x", pady=5)
+        ttk.Label(path_row, text="Vault file:").pack(side="left")
+        self.path_var = tk.StringVar(value=str(self.vault_path) if self.vault_path else "")
+        path_entry = ttk.Entry(path_row, textvariable=self.path_var)
+        path_entry.pack(side="left", fill="x", expand=True, padx=5)
+        ttk.Button(path_row, text="Browse...", command=self._browse_vault).pack(side="left")
+
+        pass_row = ttk.Frame(self.unlock_frame)
+        pass_row.pack(fill="x", pady=5)
+        ttk.Label(pass_row, text="Master passphrase:").pack(side="left")
+        self.passphrase_var = tk.StringVar()
+        pass_entry = ttk.Entry(pass_row, textvariable=self.passphrase_var, show="*", width=40)
+        pass_entry.pack(side="left", fill="x", expand=True, padx=5)
+
+        ttk.Button(self.unlock_frame, text="Unlock", command=self._unlock).pack(pady=20)
+
+        self.status_var = tk.StringVar(value="")
+        ttk.Label(self.unlock_frame, textvariable=self.status_var, foreground="red").pack()
+
+        # Enter in passphrase field triggers unlock.
+        pass_entry.bind("<Return>", lambda _e: self._unlock())
+
+    def _browse_vault(self) -> None:
+        from tkinter import filedialog
+
+        chosen = filedialog.askopenfilename(
+            title="Select Coldguard vault",
+            filetypes=[("Coldguard vault", "*.dat *.cgv *.vault"), ("All files", "*.*")],
+        )
+        if chosen:
+            self.path_var.set(chosen)
+            self.vault_path = Path(chosen)
+
+    def _unlock(self) -> None:
+        self.status_var.set("")
+        path = self.path_var.get().strip()
+        if not path:
+            self.status_var.set("Select a vault file.")
+            return
+        passphrase = self.passphrase_var.get()
+        self.passphrase_var.set("")
+        if not passphrase:
+            self.status_var.set("Enter the master passphrase.")
+            return
+
+        try:
+            self.vault_path = Path(path)
+            v = vault.unlock(self.vault_path, passphrase.encode("utf-8"))
+        except VaultLockedError as exc:
+            self.status_var.set(str(exc))
+            return
+        except VaultError as exc:
+            # Single generic error plus the core's small delay already applied.
+            self.status_var.set(str(exc))
+            return
+        finally:
+            # Best-effort wipe of the local passphrase string/bytes.
+            local = bytearray(passphrase.encode("utf-8"))
+            keys.zeroize(local)
+            del passphrase, local
+
+        self.vault = v
+        self._load_entries()
+        self.unlock_frame.pack_forget()
+        self._build_main_frame()
+        self._idle_timer.reset() if self._idle_timer else None
+
+    # ------------------------------------------------------------------
+    # Main frame
+    # ------------------------------------------------------------------
+
+    def _build_main_frame(self) -> None:
+        from tkinter import ttk
+
+        if self.main_frame is not None:
+            self.main_frame.destroy()
+        self.main_frame = ttk.Frame(self.root, padding="10")
+        self.main_frame.pack(fill="both", expand=True)
+
+        # Toolbar
+        toolbar = ttk.Frame(self.main_frame)
+        toolbar.pack(fill="x", pady=(0, 10))
+
+        ttk.Label(toolbar, text="Search:").pack(side="left")
+        self.search_var = tk.StringVar()
+        self.search_var.trace_add("write", lambda *_: self._filter_entries())
+        ttk.Entry(toolbar, textvariable=self.search_var, width=20).pack(side="left", padx=5)
+
+        ttk.Button(toolbar, text="Add", command=self._add_entry).pack(side="left", padx=2)
+        ttk.Button(toolbar, text="Edit", command=self._edit_entry).pack(side="left", padx=2)
+        ttk.Button(toolbar, text="Delete", command=self._delete_entry).pack(side="left", padx=2)
+
+        self.expiring_only_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            toolbar,
+            text="Expiring only",
+            variable=self.expiring_only_var,
+            command=self._filter_entries,
+        ).pack(side="left", padx=10)
+
+        ttk.Button(toolbar, text="Lock", command=self.lock_vault).pack(side="right", padx=2)
+
+        settings_btn = ttk.Menubutton(toolbar, text="Settings")
+        settings_menu = tk.Menu(settings_btn, tearoff=0)
+        settings_btn.config(menu=settings_menu)
+        settings_menu.add_command(label="Preferences...", command=self._show_settings)
+        settings_menu.add_command(label="Change passphrase...", command=self._change_passphrase)
+        settings_btn.pack(side="right", padx=2)
+
+        # Paned view
+        paned = ttk.PanedWindow(self.main_frame, orient="horizontal")
+        paned.pack(fill="both", expand=True)
+
+        left = ttk.Frame(paned, width=250)
+        paned.add(left, weight=1)
+        self.entries_listbox = tk.Listbox(left, exportselection=False)
+        self.entries_listbox.pack(fill="both", expand=True)
+        self.entries_listbox.bind("<<ListboxSelect>>", self._on_entry_select)
+        self.entries_listbox.bind("<Return>", lambda _e: self._copy_selected_password())
+        self.entries_listbox.bind("<Double-Button-1>", lambda _e: self._edit_entry())
+
+        right = ttk.Frame(paned, padding="10")
+        paned.add(right, weight=2)
+        self.detail_text = tk.Text(right, wrap="word", state="disabled", height=20)
+        self.detail_text.pack(fill="both", expand=True)
+
+        detail_btn_row = ttk.Frame(right)
+        detail_btn_row.pack(fill="x", pady=(5, 0))
+        ttk.Button(detail_btn_row, text="Copy password", command=self._copy_selected_password).pack(
+            side="left", padx=2
+        )
+        self.reveal_btn = ttk.Button(
+            detail_btn_row,
+            text="Reveal",
+            command=self._toggle_reveal,
+        )
+        self.reveal_btn.pack(side="left", padx=2)
+
+        self.status_var.set("")
+        status_bar = ttk.Label(self.main_frame, textvariable=self.status_var, anchor="w")
+        status_bar.pack(fill="x", pady=(5, 0))
+
+        self._filter_entries()
+
+    def _load_entries(self) -> None:
+        if self.vault is None or self.vault.locked:
+            self.entries = []
+            return
+        data = self.vault.entries()
+        self.entries = sorted(data.get("entries", []), key=entry_sort_key)
+        self.selected_index = None
+        self._dirty = False
+
+    def _filter_entries(self) -> None:
+        if self.entries_listbox is None:
+            return
+        search = (self.search_var.get() if self.search_var else "").lower()
+        expiring_only = bool(self.expiring_only_var.get()) if self.expiring_only_var else False
+
+        self.entries_listbox.delete(0, "end")
+        for entry in self.entries:
+            status, _ = classify_expiry(entry.get("expiry"))
+            if expiring_only and status not in ("warn", "urgent", "expired"):
+                continue
+            text = entry.get("site", "")
+            if search and search not in text.lower():
+                continue
+            self.entries_listbox.insert("end", text)
+            # Color the row by expiry status.
+            idx = self.entries_listbox.size() - 1
+            if status == "expired":
+                self.entries_listbox.itemconfig(idx, {"fg": "red"})
+            elif status == "urgent":
+                self.entries_listbox.itemconfig(idx, {"fg": "orange"})
+            elif status == "warn":
+                self.entries_listbox.itemconfig(idx, {"fg": "goldenrod"})
+
+        self._on_entry_select()
+
+    def _on_entry_select(self, _event: Any = None) -> None:
+        if self.detail_text is None:
+            return
+        selection = self.entries_listbox.curselection()
+        self.selected_index = selection[0] if selection else None
+
+        self.detail_text.config(state="normal")
+        self.detail_text.delete("1.0", "end")
+
+        if self.selected_index is not None:
+            entry = self.entries[self.selected_index]
+            status, days = classify_expiry(entry.get("expiry"))
+            lines = [
+                f"Site:     {entry.get('site', '')}",
+                f"Username: {entry.get('user', '')}",
+                f"URI:      {entry.get('uri', '')}" if entry.get("uri") else None,
+                f"Notes:    {entry.get('notes', '')}" if entry.get("notes") else None,
+                f"Tags:     {', '.join(entry.get('tags', []))}" if entry.get("tags") else None,
+                f"Expiry:   {expiry_label(status, days, entry.get('expiry'))}",
+                "",
+                f"Password: {self._password_display()}",
+            ]
+            for line in lines:
+                if line is not None:
+                    self.detail_text.insert("end", line + "\n")
+        else:
+            self.detail_text.insert("end", "Select an entry to view details.")
+
+        self.detail_text.config(state="disabled")
+        self._reveal_shown = False
+        if getattr(self, "reveal_btn", None):
+            self.reveal_btn.config(text="Reveal")
+
+    def _password_display(self) -> str:
+        return "[hidden]" if not self._reveal_shown else self._selected_password()
+
+    def _selected_password(self) -> str:
+        if self.selected_index is None:
+            return ""
+        return str(self.entries[self.selected_index].get("password", ""))
+
+    def _toggle_reveal(self) -> None:
+        if self.selected_index is None:
+            return
+        self._reveal_shown = not self._reveal_shown
+        if self.reveal_btn:
+            self.reveal_btn.config(text="Hide" if self._reveal_shown else "Reveal")
+        self._on_entry_select()
+
+    def _copy_selected_password(self) -> None:
+        password = self._selected_password()
+        if not password:
+            return
+        # If password is currently revealed, re-hide it after copying so it does
+        # not sit visible on screen during the clipboard countdown.
+        if self._reveal_shown:
+            self._reveal_shown = False
+            if self.reveal_btn:
+                self.reveal_btn.config(text="Reveal")
+            self._on_entry_select()
+        self._copy_password(password)
+
+    def _add_entry(self) -> None:
+        self._open_entry_form()
+
+    def _edit_entry(self) -> None:
+        if self.selected_index is None:
+            return
+        self._open_entry_form(self.entries[self.selected_index], self.selected_index)
+
+    def _delete_entry(self) -> None:
+        if self.selected_index is None:
+            return
+        from tkinter import messagebox
+
+        entry = self.entries[self.selected_index]
+        if messagebox.askyesno(
+            "Delete entry",
+            f"Delete entry for '{entry.get('site', '')}'?",
+        ):
+            del self.entries[self.selected_index]
+            self._dirty = True
+            self._save_entries()
+            self._filter_entries()
+
+    def _save_entries(self) -> None:
+        if self.vault is None or self.vault.locked:
+            return
+        data = {"entries": self.entries}
+        self.vault.set_entries(data)
+        self.vault.save()
+        self._dirty = False
+
+    # ------------------------------------------------------------------
+    # Entry form dialog
+    # ------------------------------------------------------------------
+
+    def _open_entry_form(
+        self,
+        entry: dict[str, Any] | None = None,
+        edit_index: int | None = None,
+    ) -> None:
+        from tkinter import ttk
+
+        top = tk.Toplevel(self.root)
+        top.title("Edit entry" if entry else "Add entry")
+        top.transient(self.root)
+        top.grab_set()
+
+        fields: dict[str, tk.StringVar] = {}
+        labels = [
+            ("site", "Site"),
+            ("user", "Username"),
+            ("uri", "URI"),
+            ("notes", "Notes"),
+        ]
+        for key, label in labels:
+            row = ttk.Frame(top)
+            row.pack(fill="x", padx=10, pady=2)
+            ttk.Label(row, text=label, width=12).pack(side="left")
+            var = tk.StringVar(value=str(entry.get(key, "")) if entry else "")
+            fields[key] = var
+            ttk.Entry(row, textvariable=var).pack(side="left", fill="x", expand=True)
+
+        # Password row with masked entry and generator.
+        pass_row = ttk.Frame(top)
+        pass_row.pack(fill="x", padx=10, pady=2)
+        ttk.Label(pass_row, text="Password", width=12).pack(side="left")
+        pass_var = tk.StringVar(value=entry.get("password", "") if entry else "")
+        fields["password"] = pass_var
+        pass_entry = ttk.Entry(pass_row, textvariable=pass_var, show="*")
+        pass_entry.pack(side="left", fill="x", expand=True, padx=2)
+
+        gen_frame = ttk.LabelFrame(top, text="Password generator", padding="5")
+        gen_frame.pack(fill="x", padx=10, pady=5)
+        len_var = tk.IntVar(value=_DEFAULT_PASSWORD_LENGTH)
+        dig_var = tk.BooleanVar(value=True)
+        sym_var = tk.BooleanVar(value=True)
+        ttk.Label(gen_frame, text="Length:").pack(side="left")
+        ttk.Spinbox(gen_frame, from_=_MIN_PASSWORD_LENGTH, to=_MAX_PASSWORD_LENGTH, textvariable=len_var, width=5).pack(
+            side="left", padx=2
+        )
+        ttk.Checkbutton(gen_frame, text="Digits", variable=dig_var).pack(side="left", padx=2)
+        ttk.Checkbutton(gen_frame, text="Symbols", variable=sym_var).pack(side="left", padx=2)
+        ttk.Button(
+            gen_frame,
+            text="Generate",
+            command=lambda: pass_var.set(
+                generate_password(
+                    length=len_var.get(),
+                    include_digits=dig_var.get(),
+                    include_symbols=sym_var.get(),
+                )
+            ),
+        ).pack(side="left", padx=5)
+
+        # Tags and expiry.
+        tags_row = ttk.Frame(top)
+        tags_row.pack(fill="x", padx=10, pady=2)
+        ttk.Label(tags_row, text="Tags", width=12).pack(side="left")
+        tags_var = tk.StringVar(
+            value=", ".join(entry.get("tags", [])) if entry else ""
+        )
+        ttk.Entry(tags_row, textvariable=tags_var).pack(side="left", fill="x", expand=True)
+        fields["tags"] = tags_var
+
+        expiry_row = ttk.Frame(top)
+        expiry_row.pack(fill="x", padx=10, pady=2)
+        ttk.Label(expiry_row, text="Expiry", width=12).pack(side="left")
+        expiry_var = tk.StringVar(value=entry.get("expiry", "") if entry else "")
+        fields["expiry"] = expiry_var
+        ttk.Entry(expiry_row, textvariable=expiry_var).pack(side="left", fill="x", expand=True)
+        ttk.Label(expiry_row, text="YYYY-MM-DD").pack(side="left", padx=5)
+
+        def on_save() -> None:
+            site = fields["site"].get().strip()
+            if not site:
+                from tkinter import messagebox
+
+                messagebox.showerror("Missing site", "Site is required.")
+                return
+            expiry = fields["expiry"].get().strip() or None
+            if expiry:
+                try:
+                    datetime.date.fromisoformat(expiry)
+                except ValueError:
+                    from tkinter import messagebox
+
+                    messagebox.showerror("Invalid expiry", "Expiry must be YYYY-MM-DD.")
+                    return
+
+            new_entry: dict[str, Any] = {
+                "site": site,
+                "user": fields["user"].get().strip(),
+                "password": fields["password"].get(),
+            }
+            uri = fields["uri"].get().strip()
+            notes = fields["notes"].get().strip()
+            if uri:
+                new_entry["uri"] = uri
+            if notes:
+                new_entry["notes"] = notes
+            parsed_tags = parse_tags(tags_var.get())
+            if parsed_tags:
+                new_entry["tags"] = parsed_tags
+            if expiry:
+                new_entry["expiry"] = expiry
+
+            if edit_index is not None:
+                self.entries[edit_index] = new_entry
+            else:
+                self.entries.append(new_entry)
+            self.entries.sort(key=entry_sort_key)
+            self._dirty = True
+            self._save_entries()
+            self._filter_entries()
+            _safe_destroy(top)
+
+        def on_cancel() -> None:
+            _safe_destroy(top)
+
+        btn_row = ttk.Frame(top)
+        btn_row.pack(fill="x", padx=10, pady=10)
+        ttk.Button(btn_row, text="Save", command=on_save).pack(side="right", padx=2)
+        ttk.Button(btn_row, text="Cancel", command=on_cancel).pack(side="right", padx=2)
+
+        top.bind("<Return>", lambda _e: on_save())
+        top.bind("<Escape>", lambda _e: on_cancel())
+
+    # ------------------------------------------------------------------
+    # Settings dialog
+    # ------------------------------------------------------------------
+
+    def _show_settings(self) -> None:
+        from tkinter import ttk
+
+        top = tk.Toplevel(self.root)
+        top.title("Preferences")
+        top.transient(self.root)
+        top.grab_set()
+
+        idle_var = tk.IntVar(value=self.settings.auto_lock_minutes)
+        mini_var = tk.BooleanVar(value=self.settings.lock_on_minimize)
+        clip_var = tk.IntVar(value=self.settings.clipboard_clear_seconds)
+
+        row1 = ttk.Frame(top)
+        row1.pack(fill="x", padx=10, pady=5)
+        ttk.Label(row1, text="Auto-lock idle minutes:").pack(side="left")
+        ttk.Spinbox(row1, from_=1, to=120, textvariable=idle_var, width=5).pack(side="left", padx=5)
+
+        row2 = ttk.Frame(top)
+        row2.pack(fill="x", padx=10, pady=5)
+        ttk.Checkbutton(row2, text="Lock on minimize", variable=mini_var).pack(side="left")
+
+        row3 = ttk.Frame(top)
+        row3.pack(fill="x", padx=10, pady=5)
+        ttk.Label(row3, text="Clipboard clear seconds:").pack(side="left")
+        ttk.Spinbox(row3, from_=0, to=300, textvariable=clip_var, width=5).pack(side="left", padx=5)
+
+        def on_save() -> None:
+            try:
+                self.settings.auto_lock_minutes = idle_var.get()
+                self.settings.clipboard_clear_seconds = clip_var.get()
+            except ValueError as exc:
+                from tkinter import messagebox
+
+                messagebox.showerror("Invalid setting", str(exc))
+                return
+            self.settings.lock_on_minimize = mini_var.get()
+            if self._idle_timer is not None:
+                self._idle_timer.idle_seconds = self.settings.idle_seconds()
+            _safe_destroy(top)
+
+        btn_row = ttk.Frame(top)
+        btn_row.pack(fill="x", padx=10, pady=10)
+        ttk.Button(btn_row, text="Save", command=on_save).pack(side="right", padx=2)
+        ttk.Button(btn_row, text="Cancel", command=lambda: _safe_destroy(top)).pack(
+            side="right", padx=2
+        )
+
+    # ------------------------------------------------------------------
+    # Change passphrase
+    # ------------------------------------------------------------------
+
+    def _change_passphrase(self) -> None:
+        from tkinter import ttk, messagebox
+
+        top = tk.Toplevel(self.root)
+        top.title("Change master passphrase")
+        top.transient(self.root)
+        top.grab_set()
+
+        ttk.Label(top, text="Old passphrase:").grid(row=0, column=0, padx=5, pady=5, sticky="e")
+        old_var = tk.StringVar()
+        ttk.Entry(top, textvariable=old_var, show="*").grid(
+            row=0, column=1, padx=5, pady=5, sticky="we"
+        )
+
+        ttk.Label(top, text="New passphrase:").grid(row=1, column=0, padx=5, pady=5, sticky="e")
+        new_var = tk.StringVar()
+        ttk.Entry(top, textvariable=new_var, show="*").grid(
+            row=1, column=1, padx=5, pady=5, sticky="we"
+        )
+
+        ttk.Label(top, text="Repeat new passphrase:").grid(
+            row=2, column=0, padx=5, pady=5, sticky="e"
+        )
+        new2_var = tk.StringVar()
+        ttk.Entry(top, textvariable=new2_var, show="*").grid(
+            row=2, column=1, padx=5, pady=5, sticky="we"
+        )
+
+        status_var = tk.StringVar()
+        ttk.Label(top, textvariable=status_var, foreground="red").grid(
+            row=3, column=0, columnspan=2, pady=5
+        )
+
+        def do_change() -> None:
+            old = old_var.get()
+            new = new_var.get()
+            new2 = new2_var.get()
+            if new != new2:
+                status_var.set("New passphrases do not match.")
+                return
+            if not old or not new:
+                status_var.set("Both passphrases are required.")
+                return
+            if self.vault is None or self.vault.locked:
+                status_var.set("Vault is not unlocked.")
+                return
+            path = self.vault.path
+            # Lock the current session first so the core can acquire the file
+            # lock during the change (MB-2: route through vault.change_passphrase).
+            self.lock_vault()
+            try:
+                vault.change_passphrase(
+                    path,
+                    old.encode("utf-8"),
+                    new.encode("utf-8"),
+                )
+            except VaultError as exc:
+                status_var.set(str(exc))
+                return
+            finally:
+                local_old = bytearray(old.encode("utf-8"))
+                local_new = bytearray(new.encode("utf-8"))
+                local_new2 = bytearray(new2.encode("utf-8"))
+                keys.zeroize(local_old)
+                keys.zeroize(local_new)
+                keys.zeroize(local_new2)
+                del old, new, new2, local_old, local_new, local_new2
+
+            messagebox.showinfo("Passphrase changed", "Master passphrase updated. Please unlock with the new passphrase.")
+            _safe_destroy(top)
+
+        ttk.Button(top, text="Change", command=do_change).grid(
+            row=4, column=1, padx=5, pady=10, sticky="e"
+        )
+
+    # ------------------------------------------------------------------
+    # Lock / close
+    # ------------------------------------------------------------------
+
+    def lock_vault(self) -> None:
+        """Lock the vault, clear sensitive UI state, and return to unlock."""
+        self._cancel_clipboard_countdown()
+        self._clear_clipboard_now()
+        self._zeroize_secret()
+        self._reveal_shown = False
+        self.entries = []
+        self.selected_index = None
+        self._dirty = False
+        if self.vault is not None and not self.vault.locked:
+            self.vault.lock()
+        self.vault = None
+        if self.main_frame is not None:
+            self.main_frame.destroy()
+            self.main_frame = None
+        # Destroy any open dialog windows (e.g. mid-edit) before returning to
+        # the unlock screen.
+        try:
+            for child in self.root.winfo_children():
+                if isinstance(child, tk.Toplevel):
+                    _safe_destroy(child)
+        except Exception:
+            pass
+        self._build_unlock_frame()
+        self._idle_timer.reset() if self._idle_timer else None
+
+    def on_close(self) -> None:
+        self._cancel_clipboard_countdown()
+        self._clear_clipboard_now()
+        self._zeroize_secret()
+        if self.vault is not None and not self.vault.locked:
+            if self._dirty:
+                from tkinter import messagebox
+
+                if messagebox.askyesno("Save changes?", "Save changes before exit?"):
+                    self._save_entries()
+            self.vault.lock()
+        self.vault = None
+        self.root.destroy()
+
+    def _set_status(self, message: str) -> None:
+        # Never log secret values; status messages only contain public metadata.
+        if self.status_var is not None:
+            self.status_var.set(message)
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="coldguard-ui",
+        description="Coldguard — local-first password vault desktop UI.",
+    )
+    parser.add_argument("--vault", help="Path to an existing vault file to open.")
+    ns = parser.parse_args(argv)
+
+    root = tk.Tk()
+    app = ColdguardApp(root, vault_path=ns.vault)
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

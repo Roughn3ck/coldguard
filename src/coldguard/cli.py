@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import VaultError, VaultLockedError, aead, format, keys, kdf, vault
+from . import VaultError, VaultLockedError, format, keys, kdf, vault
 
 # Linux prctl constants.
 PR_SET_DUMPABLE = 4
@@ -689,64 +689,19 @@ def cmd_expiring(ns: argparse.Namespace) -> int:
 def cmd_changepass(ns: argparse.Namespace) -> int:
     path = Path(ns.path)
     old_passphrase = _prompt_existing_passphrase("old master passphrase")
+    new_passphrase = _prompt_new_passphrase("new master passphrase")
     try:
-        v = vault.unlock(path, bytes(old_passphrase))
-    except Exception:
+        _validate_passphrase_strength(new_passphrase)
+    except SystemExit:
         _zeroize(old_passphrase)
+        _zeroize(new_passphrase)
         raise
     try:
-        new_passphrase = _prompt_new_passphrase("new master passphrase")
-        try:
-            _validate_passphrase_strength(new_passphrase)
-        except SystemExit:
-            _zeroize(new_passphrase)
-            raise
-        try:
-            new_salt = secrets.token_bytes(format.SALT_LEN)
-            new_wrapped_dek, new_salt, new_params = keys.rewrap_dek(
-                bytes(old_passphrase),
-                bytes(new_passphrase),
-                v._header,
-                new_salt=new_salt,
-                new_params=(kdf.DEFAULT_M_KIB, kdf.DEFAULT_T, kdf.DEFAULT_P),
-            )
-            m_new, t_new, p_new = new_params
-            new_body_nonce = secrets.token_bytes(v._header.aead_nonce_len)
-            new_header = format.Header(
-                format_version=format.FORMAT_VERSION,
-                kdf_id=format.KDF_ARGON2ID,
-                salt=new_salt,
-                m_kib=m_new,
-                t_iter=t_new,
-                p_lanes=p_new,
-                cipher_id=v._header.cipher_id,
-                wrapped_dek=new_wrapped_dek,
-                body_nonce=new_body_nonce,
-            )
-            aad = format.header_associated_data(new_header)
-            body = aead.aead_encrypt(
-                v._dek,
-                bytes(v._plaintext),
-                aad,
-                new_header.cipher_id,
-                nonce=new_body_nonce,
-            )
-            data = format.build_header(
-                new_header.salt,
-                new_header.m_kib,
-                new_header.t_iter,
-                new_header.p_lanes,
-                new_header.cipher_id,
-                new_header.wrapped_dek,
-                new_header.body_nonce,
-            ) + body
-            vault._rotate_backups(str(path))
-            vault._atomic_write(str(path), data)
-        finally:
-            _zeroize(old_passphrase)
-            _zeroize(new_passphrase)
+        # MB-2: route through the audited core function; no inline rewrap+save.
+        vault.change_passphrase(path, bytes(old_passphrase), bytes(new_passphrase))
     finally:
-        v.lock()
+        _zeroize(old_passphrase)
+        _zeroize(new_passphrase)
     print("Master passphrase changed.")
     return 0
 

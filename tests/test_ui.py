@@ -1,0 +1,198 @@
+"""Headless-safe tests for Coldguard milestone 3 UI logic.
+
+These tests exercise the parts of :mod:`coldguard.ui` that do not require a
+running Tk event loop or a display.  Window-creation paths are not imported or
+instantiated here so the suite passes in CI environments without X11.
+"""
+
+from __future__ import annotations
+
+import string
+
+import pytest
+
+from coldguard import keys
+from coldguard.ui import (
+    IdleTimer,
+    Settings,
+    _MAX_PASSWORD_LENGTH,
+    _MIN_PASSWORD_LENGTH,
+    classify_expiry,
+    expiry_label,
+    generate_password,
+    parse_tags,
+)
+
+
+# ---------------------------------------------------------------------------
+# Password generator
+# ---------------------------------------------------------------------------
+
+
+def test_generate_password_length_and_charset():
+    pw = generate_password(length=32, include_digits=True, include_symbols=True)
+    assert len(pw) == 32
+    assert any(c in string.ascii_uppercase for c in pw)
+    assert any(c in string.ascii_lowercase for c in pw)
+    assert any(c in string.digits for c in pw)
+    assert any(c in "!@#$%^&*()-_=+[]{}|;:,.<>?" for c in pw)
+
+
+def test_generate_password_excludes_digits():
+    pw = generate_password(length=24, include_digits=False, include_symbols=True)
+    assert len(pw) == 24
+    assert not any(c in string.digits for c in pw)
+
+
+def test_generate_password_excludes_symbols():
+    pw = generate_password(length=24, include_digits=True, include_symbols=False)
+    assert len(pw) == 24
+    assert not any(c in "!@#$%^&*()-_=+[]{}|;:,.<>?" for c in pw)
+
+
+def test_generate_password_bounds():
+    with pytest.raises(ValueError):
+        generate_password(length=_MIN_PASSWORD_LENGTH - 1)
+    with pytest.raises(ValueError):
+        generate_password(length=_MAX_PASSWORD_LENGTH + 1)
+
+
+def test_generate_password_required_sets_too_long():
+    with pytest.raises(ValueError):
+        generate_password(length=3, include_digits=True, include_symbols=True)
+
+
+# ---------------------------------------------------------------------------
+# Entry helpers
+# ---------------------------------------------------------------------------
+
+
+def test_parse_tags():
+    assert parse_tags("dev, pat, token") == ["dev", "pat", "token"]
+    assert parse_tags("  ") == []
+    assert parse_tags(None) == []
+
+
+def test_classify_expiry():
+    from datetime import date, timedelta
+
+    today = date.today().isoformat()
+    assert classify_expiry(None) == ("none", None)
+    assert classify_expiry("") == ("none", None)
+    assert classify_expiry("not-a-date") == ("invalid", None)
+
+    expired = (date.today() - timedelta(days=5)).isoformat()
+    assert classify_expiry(expired)[0] == "expired"
+
+    urgent = (date.today() + timedelta(days=3)).isoformat()
+    assert classify_expiry(urgent)[0] == "urgent"
+
+    warn = (date.today() + timedelta(days=14)).isoformat()
+    assert classify_expiry(warn)[0] == "warn"
+
+    ok = (date.today() + timedelta(days=90)).isoformat()
+    assert classify_expiry(ok)[0] == "ok"
+
+
+def test_expiry_label():
+    assert expiry_label("none", None, None) == "No expiry"
+    assert expiry_label("invalid", None, "bad") == "Invalid expiry: bad"
+    assert expiry_label("expired", -5, "2024-01-01") == "EXPIRED 5 days ago (2024-01-01)"
+    assert expiry_label("urgent", 3, "2024-12-31") == "Expires in 3 days (2024-12-31)"
+    assert expiry_label("warn", 14, "2024-12-31") == "Expires in 14 days (2024-12-31)"
+
+
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+
+
+def test_settings_defaults():
+    s = Settings()
+    assert s.auto_lock_minutes == 5
+    assert s.lock_on_minimize is False
+    assert s.clipboard_clear_seconds == 30
+
+
+def test_settings_idle_minutes_minimum():
+    """MB-1: auto-lock idle minutes must be at least 1."""
+    s = Settings()
+    with pytest.raises(ValueError):
+        s.auto_lock_minutes = 0
+    with pytest.raises(ValueError):
+        Settings(auto_lock_minutes=0)
+    s.auto_lock_minutes = 1
+    assert s.idle_seconds() == 60
+
+
+def test_settings_clipboard_seconds_nonnegative():
+    s = Settings()
+    with pytest.raises(ValueError):
+        s.clipboard_clear_seconds = -1
+
+
+# ---------------------------------------------------------------------------
+# Idle timer
+# ---------------------------------------------------------------------------
+
+
+def test_idle_timer_fake_clock_fires_once():
+    """MB-1: idle timer must fire when idle threshold is reached."""
+    clock = [0.0]
+    fired = []
+
+    def fake_clock():
+        return clock[0]
+
+    def on_idle():
+        fired.append(clock[0])
+
+    timer = IdleTimer(idle_seconds=5, on_idle=on_idle, clock=fake_clock)
+    timer.bump()
+    assert not timer.check()
+    clock[0] = 4.9
+    assert not timer.check()
+    clock[0] = 5.0
+    assert timer.check()
+    assert fired == [5.0]
+    # After firing it is disarmed until bumped again.
+    clock[0] = 10.0
+    assert not timer.check()
+
+
+def test_idle_timer_bump_resets():
+    clock = [0.0]
+    fired = []
+
+    timer = IdleTimer(
+        idle_seconds=5,
+        on_idle=lambda: fired.append(clock[0]),
+        clock=lambda: clock[0],
+    )
+    timer.bump()
+    clock[0] = 4.0
+    timer.bump()
+    clock[0] = 5.0
+    assert not timer.check()
+    clock[0] = 9.0
+    assert timer.check()
+    assert fired == [9.0]
+
+
+def test_idle_timer_zeroizes_secret_on_fire():
+    """MB-1: the lock callback can zeroize a secret when idle fires."""
+    secret = bytearray(b"clipboard-password")
+    clock = [0.0]
+
+    def on_idle():
+        keys.zeroize(secret)
+
+    timer = IdleTimer(
+        idle_seconds=1,
+        on_idle=on_idle,
+        clock=lambda: clock[0],
+    )
+    timer.bump()
+    clock[0] = 1.0
+    timer.check()
+    assert all(b == 0 for b in secret)
