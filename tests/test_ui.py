@@ -23,6 +23,10 @@ from coldguard.ui import (
     parse_tags,
 )
 
+# Headless CSV import helpers are used by the UI import dialog; they are tested
+# here without instantiating any Tk widgets.
+from coldguard import csv_import
+
 
 # ---------------------------------------------------------------------------
 # Password generator
@@ -230,3 +234,44 @@ def test_harden_apply_disables_core_dumps_and_dumpable():
     assert state["dumpable"] == 0
     assert state["rlimit_core"] == (0, 0)
     assert state["hardened_env"] == "1"
+
+
+# ---------------------------------------------------------------------------
+# CSV import preview (headless, no Tk)
+# ---------------------------------------------------------------------------
+
+
+def test_ui_import_preview_excludes_password_and_includes_status():
+    """M4: the UI import preview table must never include a password column."""
+    rows = [
+        csv_import.ClassifiedRow(
+            row_number=1,
+            site="Example",
+            user="alice",
+            password="super-secret-must-not-leak",
+            expiry="2027-01-01",
+            decision=csv_import.ImportReason.IMPORT,
+            reason=csv_import.ImportReason.IMPORT,
+        ),
+        csv_import.ClassifiedRow(
+            row_number=2,
+            site="Bad",
+            user="bob",
+            password="another-secret",
+            decision=csv_import.ImportReason.SKIP_BLANK_PASSWORD,
+            reason=csv_import.ImportReason.SKIP_BLANK_PASSWORD,
+        ),
+    ]
+    previews = csv_import.preview_rows(rows)
+    assert len(previews) == 2
+
+    secret = "super-secret-must-not-leak"
+    preview_text = "\n".join(str(p) for p in previews)
+    assert secret not in preview_text
+    assert "another-secret" not in preview_text
+
+    assert previews[0].site == "Example"
+    assert previews[0].user == "alice"
+    assert previews[0].expiry_status == "ok"
+    assert previews[0].decision == csv_import.ImportReason.IMPORT
+    assert previews[1].reason == csv_import.ImportReason.SKIP_BLANK_PASSWORD

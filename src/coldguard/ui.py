@@ -17,7 +17,7 @@ import tkinter as tk
 from pathlib import Path
 from typing import Any, Callable
 
-from . import VaultError, VaultLockedError, harden, keys, vault
+from . import VaultError, VaultLockedError, csv_import, harden, keys, vault
 
 # Reuse the CLI's clipboard-tool discovery and invocation; the UI never
 # reimplements the subprocess logic, and it never logs secret values.
@@ -506,6 +506,7 @@ class ColdguardApp:
         ttk.Button(toolbar, text="Add", command=self._add_entry).pack(side="left", padx=2)
         ttk.Button(toolbar, text="Edit", command=self._edit_entry).pack(side="left", padx=2)
         ttk.Button(toolbar, text="Delete", command=self._delete_entry).pack(side="left", padx=2)
+        ttk.Button(toolbar, text="Import", command=self._import_entries).pack(side="left", padx=2)
 
         self.expiring_only_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(
@@ -678,6 +679,157 @@ class ColdguardApp:
             self._dirty = True
             self._save_entries()
             self._filter_entries()
+
+    def _import_entries(self) -> None:
+        """Open a CSV file picker, preview the import, and apply on confirm."""
+        from tkinter import filedialog, messagebox, ttk
+
+        if self.vault is None or self.vault.locked:
+            return
+
+        chosen = filedialog.askopenfilename(
+            title="Import CSV entries",
+            filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
+        )
+        if not chosen:
+            return
+
+        csv_path = Path(chosen)
+        try:
+            result = csv_import.classify_against_vault(
+                csv_path, self.entries, overwrite=False
+            )
+        except Exception as exc:
+            logger.error("CSV classification failed: %s", type(exc).__name__)
+            messagebox.showerror("Import failed", f"Could not read CSV: {csv_path.name}")
+            return
+
+        if result.header_error is not None:
+            messagebox.showerror("Import failed", result.header_error)
+            return
+
+        if result.summary.total == 0:
+            messagebox.showinfo("Import", "No rows found in CSV.")
+            return
+
+        self._show_import_preview(csv_path, result)
+
+    def _show_import_preview(
+        self,
+        csv_path: Path,
+        result: csv_import.ImportResult,
+    ) -> None:
+        """Show a non-secret dry-run preview dialog with Confirm/Cancel."""
+        from tkinter import messagebox, ttk
+
+        top = tk.Toplevel(self.root)
+        top.title("Import preview")
+        top.transient(self.root)
+        top.grab_set()
+        top.minsize(640, 320)
+
+        current_result = [result]
+
+        summary_var = tk.StringVar()
+
+        def refresh_summary() -> None:
+            s = current_result[0].summary
+            summary_var.set(
+                f"File: {csv_path.name} — {s.total} rows, "
+                f"{s.imported} to import, "
+                f"{s.skipped} skipped, "
+                f"{s.overwritten} overwritten"
+            )
+
+        ttk.Label(top, textvariable=summary_var).pack(pady=(10, 5), padx=10)
+        refresh_summary()
+
+        tree_frame = ttk.Frame(top)
+        tree_frame.pack(fill="both", expand=True, padx=10, pady=5)
+
+        columns = ("row", "site", "user", "expiry", "decision", "reason")
+        tree = ttk.Treeview(tree_frame, columns=columns, show="headings")
+        tree.heading("row", text="Row")
+        tree.heading("site", text="Site")
+        tree.heading("user", text="Username")
+        tree.heading("expiry", text="Expiry")
+        tree.heading("decision", text="Decision")
+        tree.heading("reason", text="Reason")
+        tree.column("row", width=50, anchor="center")
+        tree.column("site", width=150)
+        tree.column("user", width=120)
+        tree.column("expiry", width=80, anchor="center")
+        tree.column("decision", width=80, anchor="center")
+        tree.column("reason", width=120)
+
+        scrollbar = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scrollbar.set)
+        tree.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+        def populate_tree() -> None:
+            for item in tree.get_children():
+                tree.delete(item)
+            for preview in csv_import.preview_rows(current_result[0].rows):
+                tree.insert(
+                    "",
+                    "end",
+                    values=(
+                        preview.row_number,
+                        preview.site,
+                        preview.user,
+                        preview.expiry_status,
+                        preview.decision,
+                        preview.reason or "",
+                    ),
+                )
+
+        populate_tree()
+
+        overwrite_var = tk.BooleanVar(value=False)
+
+        def on_toggle_overwrite() -> None:
+            try:
+                current_result[0] = csv_import.classify_against_vault(
+                    csv_path,
+                    self.entries,
+                    overwrite=overwrite_var.get(),
+                )
+            except Exception as exc:
+                logger.error("CSV reclassification failed: %s", type(exc).__name__)
+                return
+            refresh_summary()
+            populate_tree()
+
+        ttk.Checkbutton(
+            top,
+            text="Replace existing duplicates",
+            variable=overwrite_var,
+            command=on_toggle_overwrite,
+        ).pack(anchor="w", padx=10, pady=(0, 5))
+
+        def on_confirm() -> None:
+            try:
+                written = csv_import.apply_import(self.vault, current_result[0].rows)
+            except Exception as exc:
+                logger.error("CSV import apply failed: %s", type(exc).__name__)
+                messagebox.showerror("Import failed", "Could not apply import.")
+                return
+            finally:
+                _safe_destroy(top)
+            self._load_entries()
+            self._filter_entries()
+            self._set_status(f"Imported {written} entries from {csv_path.name}")
+
+        def on_cancel() -> None:
+            _safe_destroy(top)
+
+        btn_row = ttk.Frame(top)
+        btn_row.pack(fill="x", padx=10, pady=(0, 10))
+        ttk.Button(btn_row, text="Confirm import", command=on_confirm).pack(
+            side="right", padx=2
+        )
+        ttk.Button(btn_row, text="Cancel", command=on_cancel).pack(side="right", padx=2)
 
     def _save_entries(self) -> None:
         if self.vault is None or self.vault.locked:

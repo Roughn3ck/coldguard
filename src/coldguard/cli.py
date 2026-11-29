@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import VaultError, VaultLockedError, format, harden, keys, kdf, vault
+from . import VaultError, VaultLockedError, csv_import, format, harden, keys, kdf, vault
 
 
 # Backward-compatible aliases for existing tests and consumers.
@@ -681,6 +681,50 @@ def cmd_changepass(ns: argparse.Namespace) -> int:
     return 0
 
 
+def _print_import_summary(result: csv_import.ImportResult, dry_run: bool) -> None:
+    """Print a non-secret import summary and skip reasons."""
+    s = result.summary
+    print(
+        f"CSV import summary: {s.total} rows, "
+        f"{s.imported} to import, "
+        f"{s.skipped} skipped, "
+        f"{s.overwritten} overwritten"
+    )
+    for row in result.rows:
+        if row.is_imported():
+            continue
+        print(f"row {row.row_number}: {row.reason}")
+    if dry_run:
+        print("Dry run - no changes made.")
+
+
+def cmd_import(ns: argparse.Namespace) -> int:
+    path = Path(ns.path)
+    csv_path = Path(ns.file)
+    if not csv_path.exists():
+        _fail(f"CSV file not found: {csv_path}")
+
+    passphrase = _prompt_existing_passphrase("master passphrase")
+    v = vault.unlock(path, bytes(passphrase))
+    _zeroize(passphrase)
+    try:
+        existing = v.entries().get("entries", [])
+        result = csv_import.classify_against_vault(
+            csv_path, existing, overwrite=bool(ns.overwrite)
+        )
+        if result.header_error is not None:
+            _fail(result.header_error)
+
+        _print_import_summary(result, dry_run=bool(ns.dry_run))
+
+        if not ns.dry_run:
+            written = csv_import.apply_import(v, result.rows)
+            print(f"Imported {written} entries.")
+    finally:
+        v.lock()
+    return 0
+
+
 def cmd_doctor(ns: argparse.Namespace) -> int:
     state = harden.state()
     dumpable = state["dumpable"]
@@ -816,6 +860,21 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cp = sub.add_parser("changepass", help="Change the vault master passphrase.")
     p_cp.add_argument("path", help="Path to the vault file.")
 
+    # import
+    p_imp = sub.add_parser("import", help="Import entries from a CSV file.")
+    p_imp.add_argument("path", help="Path to the vault file.")
+    p_imp.add_argument("--file", required=True, help="Path to the CSV file.")
+    p_imp.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview which rows would import or skip without modifying the vault.",
+    )
+    p_imp.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace existing entries that have the same site and username.",
+    )
+
     # doctor
     p_doc = sub.add_parser("doctor", help="Environment and hardening check.")
     p_doc.add_argument("path", nargs="?", help="Optional vault path to inspect header.")
@@ -836,6 +895,7 @@ _COMMANDS: dict[str, Any] = {
     "list": cmd_list,
     "expiring": cmd_expiring,
     "changepass": cmd_changepass,
+    "import": cmd_import,
     "doctor": cmd_doctor,
 }
 

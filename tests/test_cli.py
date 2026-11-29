@@ -375,3 +375,69 @@ def test_get_without_clipboard_tool_falls_back_with_message(python, cli_env, tmp
     assert "No clipboard tool found" in combined
     assert "--show" in combined
     assert "secret-password-123" not in combined
+
+
+# ---------------------------------------------------------------------------
+# CSV import (milestone 4)
+# ---------------------------------------------------------------------------
+
+
+def test_cli_import_command_routes_through_csv_import(tmp_dir, monkeypatch, capsys):
+    """M4: cmd_import must use the headless csv_import module and not reimplement parsing."""
+    from argparse import Namespace
+
+    from coldguard.cli import cmd_import
+    from coldguard import csv_import
+
+    vault_path = tmp_dir / "vault.dat"
+    csv_path = tmp_dir / "import.csv"
+    csv_path.write_text("site,user,password\nExample,alice,P@ssw0rd1\n", encoding="utf-8")
+
+    v = vault.create_vault(vault_path, PASSPHRASE.encode("utf-8"))
+    try:
+        v.save()
+    finally:
+        v.lock()
+
+    monkeypatch.setattr("coldguard.cli.getpass.getpass", lambda _prompt: PASSPHRASE)
+
+    classify_calls = []
+    original_classify = csv_import.classify_against_vault
+
+    def spy_classify(path, existing, overwrite=False):
+        classify_calls.append((path, existing, overwrite))
+        return original_classify(path, existing, overwrite)
+
+    monkeypatch.setattr("coldguard.csv_import.classify_against_vault", spy_classify)
+
+    apply_calls = []
+    original_apply = csv_import.apply_import
+
+    def spy_apply(vault, rows):
+        apply_calls.append((vault, rows))
+        return original_apply(vault, rows)
+
+    monkeypatch.setattr("coldguard.csv_import.apply_import", spy_apply)
+
+    ns = Namespace(path=str(vault_path), file=str(csv_path), dry_run=False, overwrite=False)
+    assert cmd_import(ns) == 0
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err
+
+    assert len(classify_calls) == 1
+    assert str(classify_calls[0][0]) == str(csv_path)
+    assert len(apply_calls) == 1
+    assert "CSV import summary" in combined
+    assert "P@ssw0rd1" not in combined
+    assert "alice" not in combined
+
+    # Verify the vault actually contains the imported entry.
+    v2 = vault.unlock(vault_path, PASSPHRASE.encode("utf-8"))
+    try:
+        entries = v2.entries()["entries"]
+        assert len(entries) == 1
+        assert entries[0]["site"] == "Example"
+        assert entries[0]["user"] == "alice"
+        assert entries[0]["password"] == "P@ssw0rd1"
+    finally:
+        v2.lock()
