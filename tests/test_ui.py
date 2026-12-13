@@ -8,6 +8,7 @@ instantiated here so the suite passes in CI environments without X11.
 from __future__ import annotations
 
 import string
+from datetime import date, timedelta
 
 import pytest
 
@@ -249,7 +250,7 @@ def test_ui_import_preview_excludes_password_and_includes_status():
             site="Example",
             user="alice",
             password="super-secret-must-not-leak",
-            expiry="2027-01-01",
+            expiry=(date.today() + timedelta(days=400)).isoformat(),
             decision=csv_import.ImportReason.IMPORT,
             reason=csv_import.ImportReason.IMPORT,
         ),
