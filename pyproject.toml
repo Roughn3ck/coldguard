@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "coldguard"
-version = "1.0.0"
+version = "1.1.0"
 description = "Coldguard — local-first password vault"
 requires-python = ">=3.12"
 dependencies = [
@@ -21,3 +21,6 @@ coldguard-ui = "coldguard.ui:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+coldguard = ["assets/*.png"]

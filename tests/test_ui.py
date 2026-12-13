@@ -19,9 +19,12 @@ from coldguard.ui import (
     _MAX_PASSWORD_LENGTH,
     _MIN_PASSWORD_LENGTH,
     classify_expiry,
+    classify_password_strength,
     expiry_label,
+    format_idle_countdown,
     generate_password,
     parse_tags,
+    SHORTCUTS,
 )
 
 # Headless CSV import helpers are used by the UI import dialog; they are tested
@@ -276,3 +279,79 @@ def test_ui_import_preview_excludes_password_and_includes_status():
     assert previews[0].expiry_status == "ok"
     assert previews[0].decision == csv_import.ImportReason.IMPORT
     assert previews[1].reason == csv_import.ImportReason.SKIP_BLANK_PASSWORD
+
+
+# ---------------------------------------------------------------------------
+# Password strength meter
+# ---------------------------------------------------------------------------
+
+
+def test_classify_password_strength_weak():
+    """Very short or single-class passwords are weak."""
+    assert classify_password_strength("")[0] == "weak"
+    assert classify_password_strength("abc")[0] == "weak"
+    assert classify_password_strength("abcdefgh")[0] == "weak"  # length 8, single class
+    assert classify_password_strength("password123")[0] == "weak"  # common
+
+
+def test_classify_password_strength_fair():
+    """Mixed case without full diversity, or moderate length, is fair."""
+    assert classify_password_strength("Ab1!")[0] == "weak"  # too short
+    level, score, label = classify_password_strength("Abcdef1!")
+    assert level == "fair"
+    assert 0 <= score <= 100
+    assert "Fair" in label
+
+
+def test_classify_password_strength_strong():
+    """Long, mixed-case, digit + symbol passwords are strong."""
+    level, score, label = classify_password_strength("Correct-Horse-Battery-Staple!42")
+    assert level == "strong"
+    assert score >= 80
+    assert label == "Strong"
+
+
+# ---------------------------------------------------------------------------
+# Idle countdown formatting
+# ---------------------------------------------------------------------------
+
+
+def test_format_idle_countdown():
+    assert format_idle_countdown(0) == "0s"
+    assert format_idle_countdown(45) == "45s"
+    assert format_idle_countdown(60) == "1m 00s"
+    assert format_idle_countdown(252) == "4m 12s"
+    assert format_idle_countdown(-10) == "0s"
+
+
+# ---------------------------------------------------------------------------
+# Keyboard shortcut bindings map
+# ---------------------------------------------------------------------------
+
+
+def test_shortcuts_map():
+    """The documented shortcuts are exposed as a stable logic-level map."""
+    assert SHORTCUTS["new_entry"] == "<Control-n>"
+    assert SHORTCUTS["focus_search"] == "<Control-f>"
+    assert SHORTCUTS["lock_now"] == "<Control-l>"
+    assert SHORTCUTS["quit"] == "<Control-q>"
+    assert SHORTCUTS["copy_password"] == "<Control-c>"
+
+
+# ---------------------------------------------------------------------------
+# Idle timer remaining seconds helper
+# ---------------------------------------------------------------------------
+
+
+def test_idle_timer_remaining_seconds():
+    clock = [0.0]
+    timer = IdleTimer(
+        idle_seconds=10,
+        on_idle=lambda: None,
+        clock=lambda: clock[0],
+    )
+    timer.bump()
+    clock[0] = 3.0
+    assert timer.remaining_seconds() == 7
+    clock[0] = 10.0
+    assert timer.remaining_seconds() == 0

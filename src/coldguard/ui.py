@@ -1,4 +1,4 @@
-"""Coldguard desktop UI — milestone 3.
+"""Coldguard desktop UI — milestone 3 / v1.1 polish.
 
 A Tkinter application layered on the audited crypto core.  UI logic that does
 not depend on a display is kept at module level and in plain classes so it can
@@ -7,6 +7,7 @@ be unit-tested in headless environments without creating Tk widgets.
 
 from __future__ import annotations
 
+import argparse
 import datetime
 import logging
 import secrets
@@ -18,6 +19,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import VaultError, VaultLockedError, csv_import, harden, keys, vault
+from . import assets as _assets
+from . import ui_style
 
 # Reuse the CLI's clipboard-tool discovery and invocation; the UI never
 # reimplements the subprocess logic, and it never logs secret values.
@@ -73,6 +76,200 @@ def generate_password(
         j = secrets.randbelow(i + 1)
         password_chars[i], password_chars[j] = password_chars[j], password_chars[i]
     return "".join(password_chars)
+
+
+# ---------------------------------------------------------------------------
+# Headless-safe helpers (testable without Tk)
+# ---------------------------------------------------------------------------
+
+
+_COMMON_PASSWORDS = frozenset(
+    [
+        "password",
+        "password1",
+        "password12",
+        "password123",
+        "password1234",
+        "qwerty",
+        "qwerty1",
+        "qwerty12",
+        "qwerty123",
+        "qwertyuiop",
+        "123456",
+        "1234567",
+        "12345678",
+        "123456789",
+        "1234567890",
+        "123123",
+        "111111",
+        "000000",
+        "abc123",
+        "letmein",
+        "welcome",
+        "welcome1",
+        "welcome12",
+        "welcome123",
+        "admin",
+        "admin1",
+        "admin12",
+        "admin123",
+        "root",
+        "root123",
+        "user",
+        "user1",
+        "user123",
+        "login",
+        "login1",
+        "login123",
+        "guest",
+        "guest1",
+        "guest123",
+        "monkey",
+        "dragon",
+        "master",
+        "master1",
+        "master123",
+        "sunshine",
+        "sunshine1",
+        "football",
+        "baseball",
+        "iloveyou",
+        "iloveyou1",
+        "trustno1",
+        "princess",
+        "princess1",
+        "superman",
+        "batman",
+        "spiderman",
+        "whatever",
+        "whatever1",
+        "starwars",
+        "starwars1",
+        "startrek",
+        "startrek1",
+        "harley",
+        "hunter",
+        "hunter1",
+        "hunter12",
+        "hunter123",
+        "ranger",
+        "ranger1",
+        "thomas",
+        "robert",
+        "michael",
+        "jordan",
+        "maggie",
+        "buster",
+        "buster1",
+        "buster12",
+        "buster123",
+        "daniel",
+        "andrew",
+        "joshua",
+        "pepper",
+        "ginger",
+        "tigger",
+        "matthew",
+        "amanda",
+        "ashley",
+        "jessica",
+        "abcd1234",
+        "a1234567",
+        "zaq12wsx",
+        "1q2w3e4r",
+        "1qaz2wsx",
+        "qazwsx",
+        "qazwsx1",
+        "qazwsx12",
+        "qazwsx123",
+        "mynoob",
+        "654321",
+        "666666",
+        "7777777",
+        "888888",
+        "999999",
+        "passw0rd",
+        "pass1234",
+        "secret",
+        "secret1",
+        "secret12",
+        "secret123",
+        "access",
+        "access1",
+        "access123",
+        "changeme",
+        "changeme1",
+        "changeme123",
+        "default",
+        "default1",
+        "default123",
+        "p@ssw0rd",
+        "Password1",
+        "Password12",
+        "Password123",
+        "Password1234",
+        "Password12345",
+    ]
+)
+
+
+def classify_password_strength(password: str | None) -> tuple[str, int, str]:
+    """Return (level, score, label) for a password.
+
+    ``level`` is one of ``weak``, ``fair``, or ``strong``.  ``score`` is an
+    integer 0-100 suitable for a progress bar.  The heuristic mirrors the CLI
+    validation rules: length is the dominant factor, mixed case + digits +
+    symbols are rewarded, and known common passwords are always ``weak``.
+    """
+    if not password:
+        return ("weak", 0, "Very weak")
+
+    length = len(password)
+    if length < _MIN_PASSWORD_LENGTH:
+        return ("weak", 10, "Too short")
+
+    lowered = password.lower()
+    if lowered in _COMMON_PASSWORDS:
+        return ("weak", 15, "Common password")
+
+    has_lower = any(c.islower() for c in password)
+    has_upper = any(c.isupper() for c in password)
+    has_digit = any(c.isdigit() for c in password)
+    has_symbol = any(c in "!@#$%^&*()-_=+[]{}|;:,.<>?" for c in password)
+
+    classes = sum([bool(has_lower or has_upper), has_digit, has_symbol])
+    if classes < 2:
+        return ("weak", 25, "Add character types")
+
+    if length < 12 or classes < 3:
+        return ("fair", 55, "Fair")
+
+    if length >= 16 and classes == 3:
+        return ("strong", 90, "Strong")
+
+    return ("fair", 65, "Fair")
+
+
+def format_idle_countdown(seconds: int | float) -> str:
+    """Format remaining idle-lock seconds as ``4m 12s`` or ``12s``."""
+    seconds = max(0, int(seconds))
+    minutes, rem = divmod(seconds, 60)
+    if minutes > 0:
+        return f"{minutes}m {rem:02d}s"
+    return f"{rem}s"
+
+
+# ---------------------------------------------------------------------------
+# Keyboard shortcuts map (logic-level; the binder consumes this at runtime).
+# ---------------------------------------------------------------------------
+
+SHORTCUTS: dict[str, str] = {
+    "new_entry": "<Control-n>",
+    "focus_search": "<Control-f>",
+    "lock_now": "<Control-l>",
+    "quit": "<Control-q>",
+    "copy_password": "<Control-c>",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -223,6 +420,12 @@ class IdleTimer:
         self._last_activity = self.clock()
         self._armed = True
 
+    def remaining_seconds(self, clock: Callable[[], float] | None = None) -> int:
+        """Seconds left before the idle callback fires."""
+        clock = clock or self.clock
+        elapsed = clock() - self._last_activity
+        return max(0, int(self.idle_seconds - elapsed))
+
 
 # ---------------------------------------------------------------------------
 # Tkinter application
@@ -240,7 +443,12 @@ def _safe_destroy(window: Any) -> None:
 class ColdguardApp:
     """Main Tkinter application controller."""
 
-    def __init__(self, root: Any, vault_path: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        root: Any,
+        vault_path: str | Path | None = None,
+        no_assets: bool = False,
+    ) -> None:
         self.root = root
         self.vault_path = Path(vault_path) if vault_path else None
         self.vault: vault.Vault | None = None
@@ -254,6 +462,8 @@ class ColdguardApp:
         self._clipboard_countdown_job: str | None = None
         self._clipboard_secret: bytearray | None = None
         self._reveal_shown = False
+        self._no_assets = no_assets
+        self._icons: dict[str, tk.PhotoImage] = {}
 
         # Widget references populated during build.
         self.unlock_frame: Any = None
@@ -262,13 +472,29 @@ class ColdguardApp:
         self.passphrase_var: Any = None
         self.status_var: Any = None
         self.search_var: Any = None
-        self.entries_listbox: Any = None
-        self.detail_text: Any = None
+        self.entries_tree: Any = None
         self.expiring_only_var: Any = None
+        self._status_bar_labels: dict[str, Any] = {}
+        self._countdown_label: Any = None
+        self._dirty_label: Any = None
+        self.reveal_btn: Any = None
 
+        # Theme and window chrome.
+        ui_style.configure_style(root)
         root.title("Coldguard")
-        root.minsize(640, 480)
+        root.minsize(900, 600)
+        root.geometry(self._centered_geometry(900, 600))
         root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        # Load icons after style so the root exists; missing assets are ignored.
+        self._icons = _assets.load_icons(no_assets=no_assets, root=root)
+        if "coldguard" in self._icons:
+            try:
+                root.iconphoto(False, self._icons["coldguard"])
+            except Exception:
+                pass
+
+        ui_style.set_window_colors(root)
 
         # Bind activity events globally so any keypress or click resets idle.
         root.bind_all("<Key>", self._on_activity)
@@ -280,12 +506,61 @@ class ColdguardApp:
         self._start_idle_poller()
 
     # ------------------------------------------------------------------
+    # Window geometry
+    # ------------------------------------------------------------------
+
+    def _centered_geometry(self, width: int, height: int) -> str:
+        """Return a Tk geometry string placing the window at screen center."""
+        try:
+            screen_w = self.root.winfo_screenwidth()
+            screen_h = self.root.winfo_screenheight()
+        except Exception:
+            return f"{width}x{height}+0+0"
+        x = max(0, (screen_w - width) // 2)
+        y = max(0, (screen_h - height) // 2)
+        return f"{width}x{height}+{x}+{y}"
+
+    # ------------------------------------------------------------------
+    # Theme helpers
+    # ------------------------------------------------------------------
+
+    def _icon(self, name: str) -> tk.PhotoImage | None:
+        """Return a loaded icon by name, or None if assets are unavailable."""
+        return self._icons.get(name)
+
+    def _button_with_icon(
+        self,
+        parent: Any,
+        text: str,
+        icon_name: str,
+        command: Callable[[], None],
+        style: str = "TButton",
+    ) -> Any:
+        """Build a ttk.Button with an optional icon and text label."""
+        from tkinter import ttk
+
+        icon = self._icon(icon_name)
+        if icon is not None:
+            btn = ttk.Button(
+                parent,
+                text=f" {text}",
+                image=icon,
+                compound="left",
+                command=command,
+                style=style,
+            )
+        else:
+            btn = ttk.Button(parent, text=text, command=command, style=style)
+        return btn
+
+    # ------------------------------------------------------------------
     # Idle / lock-on-minimize
     # ------------------------------------------------------------------
 
     def _on_activity(self, _event: Any = None) -> None:
         if self._idle_timer is not None:
             self._idle_timer.bump()
+        self._update_status_bar()
 
     def _start_idle_poller(self) -> None:
         self._idle_timer = IdleTimer(
@@ -299,7 +574,7 @@ class ColdguardApp:
         if self._idle_timer is None:
             return
         self._idle_timer.check()
-        self._idle_job = self.root.after(5000, self._schedule_idle_check)
+        self._idle_job = self.root.after(1000, self._schedule_idle_check)
 
     def _auto_lock(self) -> None:
         """Idle timeout handler: ask to save if dirty, then lock."""
@@ -316,6 +591,7 @@ class ColdguardApp:
             if answer is None:
                 # Cancel = stay unlocked, reset idle window.
                 self._idle_timer.reset() if self._idle_timer else None
+                self._update_status_bar()
                 return
             if answer:
                 self._save_entries()
@@ -411,8 +687,18 @@ class ColdguardApp:
             self.unlock_frame.destroy()
         self.unlock_frame = ttk.Frame(self.root, padding="20")
         self.unlock_frame.pack(fill="both", expand=True)
+        ui_style.set_window_colors(self.unlock_frame)
 
-        ttk.Label(self.unlock_frame, text="Coldguard vault", font=("", 16)).pack(pady=(0, 20))
+        title = ttk.Label(
+            self.unlock_frame,
+            text="Coldguard vault",
+            style="Title.TLabel",
+        )
+        title.pack(pady=(0, ui_style.PADDING_LARGE))
+
+        if "coldguard" in self._icons:
+            icon_label = ttk.Label(self.unlock_frame, image=self._icons["coldguard"])
+            icon_label.pack(pady=(0, ui_style.PADDING_MEDIUM))
 
         path_row = ttk.Frame(self.unlock_frame)
         path_row.pack(fill="x", pady=5)
@@ -429,10 +715,16 @@ class ColdguardApp:
         pass_entry = ttk.Entry(pass_row, textvariable=self.passphrase_var, show="*", width=40)
         pass_entry.pack(side="left", fill="x", expand=True, padx=5)
 
-        ttk.Button(self.unlock_frame, text="Unlock", command=self._unlock).pack(pady=20)
+        ttk.Button(
+            self.unlock_frame,
+            text="Unlock",
+            command=self._unlock,
+            style="Accent.TButton",
+        ).pack(pady=20)
 
         self.status_var = tk.StringVar(value="")
-        ttk.Label(self.unlock_frame, textvariable=self.status_var, foreground="red").pack()
+        status_lbl = ttk.Label(self.unlock_frame, textvariable=self.status_var, foreground=ui_style.RED)
+        status_lbl.pack()
 
         # Enter in passphrase field triggers unlock.
         pass_entry.bind("<Return>", lambda _e: self._unlock())
@@ -491,22 +783,24 @@ class ColdguardApp:
 
         if self.main_frame is not None:
             self.main_frame.destroy()
-        self.main_frame = ttk.Frame(self.root, padding="10")
+        self.main_frame = ttk.Frame(self.root, padding=str(ui_style.PADDING_MEDIUM))
         self.main_frame.pack(fill="both", expand=True)
 
         # Toolbar
         toolbar = ttk.Frame(self.main_frame)
-        toolbar.pack(fill="x", pady=(0, 10))
+        toolbar.pack(fill="x", pady=(0, ui_style.PADDING_MEDIUM))
 
-        ttk.Label(toolbar, text="Search:").pack(side="left")
+        search_lbl = ttk.Label(toolbar, text="Search:")
+        search_lbl.pack(side="left")
         self.search_var = tk.StringVar()
         self.search_var.trace_add("write", lambda *_: self._filter_entries())
-        ttk.Entry(toolbar, textvariable=self.search_var, width=20).pack(side="left", padx=5)
+        search_entry = ttk.Entry(toolbar, textvariable=self.search_var, width=24)
+        search_entry.pack(side="left", padx=5)
 
-        ttk.Button(toolbar, text="Add", command=self._add_entry).pack(side="left", padx=2)
-        ttk.Button(toolbar, text="Edit", command=self._edit_entry).pack(side="left", padx=2)
-        ttk.Button(toolbar, text="Delete", command=self._delete_entry).pack(side="left", padx=2)
-        ttk.Button(toolbar, text="Import", command=self._import_entries).pack(side="left", padx=2)
+        self._button_with_icon(toolbar, "Add", "add", self._add_entry).pack(side="left", padx=2)
+        self._button_with_icon(toolbar, "Edit", "edit", self._edit_entry).pack(side="left", padx=2)
+        self._button_with_icon(toolbar, "Delete", "delete", self._delete_entry).pack(side="left", padx=2)
+        self._button_with_icon(toolbar, "Import", "warning", self._import_entries).pack(side="left", padx=2)
 
         self.expiring_only_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(
@@ -516,13 +810,15 @@ class ColdguardApp:
             command=self._filter_entries,
         ).pack(side="left", padx=10)
 
-        ttk.Button(toolbar, text="Lock", command=self.lock_vault).pack(side="right", padx=2)
+        self._button_with_icon(toolbar, "Lock", "lock", self.lock_vault).pack(side="right", padx=2)
 
-        settings_btn = ttk.Menubutton(toolbar, text="Settings")
-        settings_menu = tk.Menu(settings_btn, tearoff=0)
+        settings_btn = ttk.Menubutton(toolbar, text="Settings ▾")
+        settings_menu = tk.Menu(settings_btn, tearoff=0, bg=ui_style.SURFACE, fg=ui_style.TEXT)
         settings_btn.config(menu=settings_menu)
         settings_menu.add_command(label="Preferences...", command=self._show_settings)
         settings_menu.add_command(label="Change passphrase...", command=self._change_passphrase)
+        settings_menu.add_separator()
+        settings_menu.add_command(label="Keyboard shortcuts...", command=self._show_shortcuts)
         settings_btn.pack(side="right", padx=2)
 
         # Paned view
@@ -531,20 +827,60 @@ class ColdguardApp:
 
         left = ttk.Frame(paned, width=250)
         paned.add(left, weight=1)
-        self.entries_listbox = tk.Listbox(left, exportselection=False)
-        self.entries_listbox.pack(fill="both", expand=True)
-        self.entries_listbox.bind("<<ListboxSelect>>", self._on_entry_select)
-        self.entries_listbox.bind("<Return>", lambda _e: self._copy_selected_password())
-        self.entries_listbox.bind("<Double-Button-1>", lambda _e: self._edit_entry())
 
-        right = ttk.Frame(paned, padding="10")
+        self.entries_tree = ttk.Treeview(
+            left,
+            columns=("site", "user", "tags", "expiry"),
+            show="headings",
+            selectmode="browse",
+        )
+        self.entries_tree.heading("site", text="Site")
+        self.entries_tree.heading("user", text="Username")
+        self.entries_tree.heading("tags", text="Tags")
+        self.entries_tree.heading("expiry", text="Expiry")
+        self.entries_tree.column("site", width=180, minwidth=80)
+        self.entries_tree.column("user", width=140, minwidth=60)
+        self.entries_tree.column("tags", width=120, minwidth=60)
+        self.entries_tree.column("expiry", width=100, minwidth=60, anchor="center")
+
+        tree_scroll = ttk.Scrollbar(left, orient="vertical", command=self.entries_tree.yview)
+        self.entries_tree.configure(yscrollcommand=tree_scroll.set)
+        self.entries_tree.pack(side="left", fill="both", expand=True)
+        tree_scroll.pack(side="right", fill="y")
+
+        self.entries_tree.bind("<<TreeviewSelect>>", self._on_entry_select)
+        self.entries_tree.bind("<Return>", lambda _e: self._copy_selected_password())
+        self.entries_tree.bind("<Double-Button-1>", lambda _e: self._edit_entry())
+
+        # Expiry / row styling tags.
+        self.entries_tree.tag_configure("expired", foreground=ui_style.RED)
+        self.entries_tree.tag_configure("urgent", foreground=ui_style.ORANGE)
+        self.entries_tree.tag_configure("warn", foreground=ui_style.AMBER)
+        self.entries_tree.tag_configure("ok", foreground=ui_style.GREEN)
+        self.entries_tree.tag_configure("none", foreground=ui_style.SUBTEXT)
+        self.entries_tree.tag_configure("even", background=ui_style.ROW_EVEN)
+        self.entries_tree.tag_configure("odd", background=ui_style.ROW_ODD)
+
+        right = ttk.Frame(paned, padding=str(ui_style.PADDING_MEDIUM))
         paned.add(right, weight=2)
-        self.detail_text = tk.Text(right, wrap="word", state="disabled", height=20)
+        self.detail_text = tk.Text(
+            right,
+            wrap="word",
+            state="disabled",
+            height=20,
+            bg=ui_style.SURFACE,
+            fg=ui_style.TEXT,
+            insertbackground=ui_style.TEXT,
+            relief="flat",
+            font=("TkDefaultFont", 10),
+            padx=ui_style.PADDING_MEDIUM,
+            pady=ui_style.PADDING_MEDIUM,
+        )
         self.detail_text.pack(fill="both", expand=True)
 
         detail_btn_row = ttk.Frame(right)
-        detail_btn_row.pack(fill="x", pady=(5, 0))
-        ttk.Button(detail_btn_row, text="Copy password", command=self._copy_selected_password).pack(
+        detail_btn_row.pack(fill="x", pady=(ui_style.PADDING_SMALL, 0))
+        self._button_with_icon(detail_btn_row, "Copy password", "copy", self._copy_selected_password).pack(
             side="left", padx=2
         )
         self.reveal_btn = ttk.Button(
@@ -554,11 +890,114 @@ class ColdguardApp:
         )
         self.reveal_btn.pack(side="left", padx=2)
 
+        # Status bar with multiple sections.
+        status_frame = ttk.Frame(self.main_frame)
+        status_frame.pack(fill="x", pady=(ui_style.PADDING_SMALL, 0))
+
+        self._status_bar_labels["vault"] = ttk.Label(
+            status_frame,
+            text="No vault",
+            style="Status.TLabel",
+            anchor="w",
+        )
+        self._status_bar_labels["vault"].pack(side="left", padx=(0, ui_style.PADDING_MEDIUM))
+
+        sep1 = ttk.Separator(status_frame, orient="vertical")
+        sep1.pack(side="left", fill="y", padx=2)
+
+        self._status_bar_labels["lock"] = ttk.Label(
+            status_frame,
+            text="Locked",
+            style="Status.TLabel",
+            foreground=ui_style.GREEN,
+            anchor="center",
+        )
+        self._status_bar_labels["lock"].pack(side="left", padx=ui_style.PADDING_MEDIUM)
+
+        sep2 = ttk.Separator(status_frame, orient="vertical")
+        sep2.pack(side="left", fill="y", padx=2)
+
+        self._countdown_label = ttk.Label(
+            status_frame,
+            text="",
+            style="Status.TLabel",
+            foreground=ui_style.SUBTEXT,
+            anchor="center",
+        )
+        self._countdown_label.pack(side="left", padx=ui_style.PADDING_MEDIUM)
+
+        sep3 = ttk.Separator(status_frame, orient="vertical")
+        sep3.pack(side="left", fill="y", padx=2)
+
+        self._dirty_label = ttk.Label(
+            status_frame,
+            text="",
+            style="Status.TLabel",
+            foreground=ui_style.AMBER,
+            anchor="center",
+        )
+        self._dirty_label.pack(side="left", padx=ui_style.PADDING_MEDIUM)
+
+        self._status_bar_labels["status"] = ttk.Label(
+            status_frame,
+            textvariable=self.status_var,
+            style="Status.TLabel",
+            anchor="e",
+        )
+        self._status_bar_labels["status"].pack(side="right")
+
         self.status_var.set("")
-        status_bar = ttk.Label(self.main_frame, textvariable=self.status_var, anchor="w")
-        status_bar.pack(fill="x", pady=(5, 0))
+        self._update_status_bar()
+        self._bind_shortcuts()
 
         self._filter_entries()
+
+    def _bind_shortcuts(self) -> None:
+        """Bind the documented keyboard shortcuts in the main window."""
+        self.root.bind(SHORTCUTS["new_entry"], lambda _e: self._add_entry())
+        self.root.bind(SHORTCUTS["focus_search"], lambda _e: self._focus_search())
+        self.root.bind(SHORTCUTS["lock_now"], lambda _e: self.lock_vault())
+        self.root.bind(SHORTCUTS["quit"], lambda _e: self.on_close())
+        self.root.bind(SHORTCUTS["copy_password"], lambda _e: self._copy_selected_password())
+
+    def _focus_search(self) -> None:
+        """Move focus to the search entry."""
+        try:
+            # Search entry is the second child of the toolbar.
+            search_entry = self.main_frame.winfo_children()[0].winfo_children()[1]
+            search_entry.focus_set()
+            search_entry.selection_range(0, "end")
+        except Exception:
+            pass
+
+    def _update_status_bar(self) -> None:
+        """Refresh status-bar labels (vault name, lock state, idle countdown, dirty)."""
+        if self.vault_path is not None:
+            self._status_bar_labels["vault"].config(text=self.vault_path.name)
+        else:
+            self._status_bar_labels["vault"].config(text="No vault")
+
+        if self.vault is None or self.vault.locked:
+            self._status_bar_labels["lock"].config(text="Locked", foreground=ui_style.GREEN)
+        else:
+            self._status_bar_labels["lock"].config(text="Unlocked", foreground=ui_style.ACCENT)
+
+        if self._dirty:
+            self._dirty_label.config(text="● modified", foreground=ui_style.AMBER)
+        else:
+            self._dirty_label.config(text="")
+
+        if (
+            self._idle_timer is not None
+            and self.vault is not None
+            and not self.vault.locked
+        ):
+            remaining = self._idle_timer.remaining_seconds()
+            self._countdown_label.config(
+                text=f"auto-lock in {format_idle_countdown(remaining)}"
+            )
+        else:
+            self._countdown_label.config(text="")
 
     def _load_entries(self) -> None:
         if self.vault is None or self.vault.locked:
@@ -570,36 +1009,51 @@ class ColdguardApp:
         self._dirty = False
 
     def _filter_entries(self) -> None:
-        if self.entries_listbox is None:
+        if self.entries_tree is None:
             return
         search = (self.search_var.get() if self.search_var else "").lower()
         expiring_only = bool(self.expiring_only_var.get()) if self.expiring_only_var else False
 
-        self.entries_listbox.delete(0, "end")
-        for entry in self.entries:
+        # Preserve selection before clearing.
+        previous_selection = self.entries_tree.selection()
+        previous_iid = previous_selection[0] if previous_selection else None
+
+        for item in self.entries_tree.get_children():
+            self.entries_tree.delete(item)
+
+        visible_index = 0
+        for index, entry in enumerate(self.entries):
             status, _ = classify_expiry(entry.get("expiry"))
             if expiring_only and status not in ("warn", "urgent", "expired"):
                 continue
             text = entry.get("site", "")
             if search and search not in text.lower():
                 continue
-            self.entries_listbox.insert("end", text)
-            # Color the row by expiry status.
-            idx = self.entries_listbox.size() - 1
-            if status == "expired":
-                self.entries_listbox.itemconfig(idx, {"fg": "red"})
-            elif status == "urgent":
-                self.entries_listbox.itemconfig(idx, {"fg": "orange"})
-            elif status == "warn":
-                self.entries_listbox.itemconfig(idx, {"fg": "goldenrod"})
+
+            tags_list = ", ".join(entry.get("tags", []))
+            expiry_text = expiry_label(status, None, entry.get("expiry")) if status != "none" else "—"
+            row_tags = (status, "even" if visible_index % 2 == 0 else "odd")
+            self.entries_tree.insert(
+                "",
+                "end",
+                iid=str(index),
+                values=(text, entry.get("user", ""), tags_list, expiry_text),
+                tags=row_tags,
+            )
+            visible_index += 1
+
+        # Restore selection if still present.
+        if previous_iid is not None and self.entries_tree.exists(previous_iid):
+            self.entries_tree.selection_set(previous_iid)
+            self.entries_tree.see(previous_iid)
 
         self._on_entry_select()
 
     def _on_entry_select(self, _event: Any = None) -> None:
         if self.detail_text is None:
             return
-        selection = self.entries_listbox.curselection()
-        self.selected_index = selection[0] if selection else None
+        selection = self.entries_tree.selection()
+        self.selected_index = int(selection[0]) if selection else None
 
         self.detail_text.config(state="normal")
         self.detail_text.delete("1.0", "end")
@@ -627,6 +1081,7 @@ class ColdguardApp:
         self._reveal_shown = False
         if getattr(self, "reveal_btn", None):
             self.reveal_btn.config(text="Reveal")
+        self._update_status_bar()
 
     def _password_display(self) -> str:
         return "[hidden]" if not self._reveal_shown else self._selected_password()
@@ -727,6 +1182,8 @@ class ColdguardApp:
         top.transient(self.root)
         top.grab_set()
         top.minsize(640, 320)
+        ui_style.configure_style(top)
+        ui_style.set_window_colors(top)
 
         current_result = [result]
 
@@ -838,6 +1295,44 @@ class ColdguardApp:
         self.vault.set_entries(data)
         self.vault.save()
         self._dirty = False
+        self._update_status_bar()
+
+    # ------------------------------------------------------------------
+    # Strength meter widget
+    # ------------------------------------------------------------------
+
+    def _add_strength_meter(
+        self,
+        parent: Any,
+        textvariable: tk.StringVar,
+        label_text: str = "Strength",
+    ) -> Any:
+        """Add a progress bar + label that tracks the strength of a StringVar."""
+        from tkinter import ttk
+
+        frame = ttk.Frame(parent)
+        frame.pack(fill="x", pady=(ui_style.PADDING_SMALL, 0))
+
+        ttk.Label(frame, text=label_text, width=12).pack(side="left")
+        bar = ttk.Progressbar(frame, maximum=100, mode="determinate", length=120)
+        bar.pack(side="left", fill="x", expand=True, padx=5)
+        label = ttk.Label(frame, text="", width=14)
+        label.pack(side="left")
+
+        def _update(*_args: Any) -> None:
+            level, score, display = classify_password_strength(textvariable.get())
+            bar.config(value=score)
+            label.config(text=display)
+            if level == "weak":
+                label.config(foreground=ui_style.RED)
+            elif level == "fair":
+                label.config(foreground=ui_style.AMBER)
+            else:
+                label.config(foreground=ui_style.GREEN)
+
+        textvariable.trace_add("write", _update)
+        _update()
+        return frame
 
     # ------------------------------------------------------------------
     # Entry form dialog
@@ -854,6 +1349,9 @@ class ColdguardApp:
         top.title("Edit entry" if entry else "Add entry")
         top.transient(self.root)
         top.grab_set()
+        top.minsize(480, 320)
+        ui_style.configure_style(top)
+        ui_style.set_window_colors(top)
 
         fields: dict[str, tk.StringVar] = {}
         labels = [
@@ -864,7 +1362,7 @@ class ColdguardApp:
         ]
         for key, label in labels:
             row = ttk.Frame(top)
-            row.pack(fill="x", padx=10, pady=2)
+            row.pack(fill="x", padx=ui_style.PADDING_MEDIUM, pady=2)
             ttk.Label(row, text=label, width=12).pack(side="left")
             var = tk.StringVar(value=str(entry.get(key, "")) if entry else "")
             fields[key] = var
@@ -872,15 +1370,17 @@ class ColdguardApp:
 
         # Password row with masked entry and generator.
         pass_row = ttk.Frame(top)
-        pass_row.pack(fill="x", padx=10, pady=2)
+        pass_row.pack(fill="x", padx=ui_style.PADDING_MEDIUM, pady=2)
         ttk.Label(pass_row, text="Password", width=12).pack(side="left")
         pass_var = tk.StringVar(value=entry.get("password", "") if entry else "")
         fields["password"] = pass_var
         pass_entry = ttk.Entry(pass_row, textvariable=pass_var, show="*")
         pass_entry.pack(side="left", fill="x", expand=True, padx=2)
 
+        self._add_strength_meter(top, pass_var, label_text="Strength")
+
         gen_frame = ttk.LabelFrame(top, text="Password generator", padding="5")
-        gen_frame.pack(fill="x", padx=10, pady=5)
+        gen_frame.pack(fill="x", padx=ui_style.PADDING_MEDIUM, pady=5)
         len_var = tk.IntVar(value=_DEFAULT_PASSWORD_LENGTH)
         dig_var = tk.BooleanVar(value=True)
         sym_var = tk.BooleanVar(value=True)
@@ -904,7 +1404,7 @@ class ColdguardApp:
 
         # Tags and expiry.
         tags_row = ttk.Frame(top)
-        tags_row.pack(fill="x", padx=10, pady=2)
+        tags_row.pack(fill="x", padx=ui_style.PADDING_MEDIUM, pady=2)
         ttk.Label(tags_row, text="Tags", width=12).pack(side="left")
         tags_var = tk.StringVar(
             value=", ".join(entry.get("tags", [])) if entry else ""
@@ -913,7 +1413,7 @@ class ColdguardApp:
         fields["tags"] = tags_var
 
         expiry_row = ttk.Frame(top)
-        expiry_row.pack(fill="x", padx=10, pady=2)
+        expiry_row.pack(fill="x", padx=ui_style.PADDING_MEDIUM, pady=2)
         ttk.Label(expiry_row, text="Expiry", width=12).pack(side="left")
         expiry_var = tk.StringVar(value=entry.get("expiry", "") if entry else "")
         fields["expiry"] = expiry_var
@@ -968,8 +1468,8 @@ class ColdguardApp:
             _safe_destroy(top)
 
         btn_row = ttk.Frame(top)
-        btn_row.pack(fill="x", padx=10, pady=10)
-        ttk.Button(btn_row, text="Save", command=on_save).pack(side="right", padx=2)
+        btn_row.pack(fill="x", padx=ui_style.PADDING_MEDIUM, pady=10)
+        ttk.Button(btn_row, text="Save", command=on_save, style="Accent.TButton").pack(side="right", padx=2)
         ttk.Button(btn_row, text="Cancel", command=on_cancel).pack(side="right", padx=2)
 
         top.bind("<Return>", lambda _e: on_save())
@@ -986,22 +1486,25 @@ class ColdguardApp:
         top.title("Preferences")
         top.transient(self.root)
         top.grab_set()
+        top.minsize(360, 160)
+        ui_style.configure_style(top)
+        ui_style.set_window_colors(top)
 
         idle_var = tk.IntVar(value=self.settings.auto_lock_minutes)
         mini_var = tk.BooleanVar(value=self.settings.lock_on_minimize)
         clip_var = tk.IntVar(value=self.settings.clipboard_clear_seconds)
 
         row1 = ttk.Frame(top)
-        row1.pack(fill="x", padx=10, pady=5)
+        row1.pack(fill="x", padx=ui_style.PADDING_MEDIUM, pady=5)
         ttk.Label(row1, text="Auto-lock idle minutes:").pack(side="left")
         ttk.Spinbox(row1, from_=1, to=120, textvariable=idle_var, width=5).pack(side="left", padx=5)
 
         row2 = ttk.Frame(top)
-        row2.pack(fill="x", padx=10, pady=5)
+        row2.pack(fill="x", padx=ui_style.PADDING_MEDIUM, pady=5)
         ttk.Checkbutton(row2, text="Lock on minimize", variable=mini_var).pack(side="left")
 
         row3 = ttk.Frame(top)
-        row3.pack(fill="x", padx=10, pady=5)
+        row3.pack(fill="x", padx=ui_style.PADDING_MEDIUM, pady=5)
         ttk.Label(row3, text="Clipboard clear seconds:").pack(side="left")
         ttk.Spinbox(row3, from_=0, to=300, textvariable=clip_var, width=5).pack(side="left", padx=5)
 
@@ -1020,11 +1523,62 @@ class ColdguardApp:
             _safe_destroy(top)
 
         btn_row = ttk.Frame(top)
-        btn_row.pack(fill="x", padx=10, pady=10)
-        ttk.Button(btn_row, text="Save", command=on_save).pack(side="right", padx=2)
+        btn_row.pack(fill="x", padx=ui_style.PADDING_MEDIUM, pady=10)
+        ttk.Button(btn_row, text="Save", command=on_save, style="Accent.TButton").pack(side="right", padx=2)
         ttk.Button(btn_row, text="Cancel", command=lambda: _safe_destroy(top)).pack(
             side="right", padx=2
         )
+
+    # ------------------------------------------------------------------
+    # Help / shortcuts dialog
+    # ------------------------------------------------------------------
+
+    def _show_shortcuts(self) -> None:
+        from tkinter import ttk
+
+        top = tk.Toplevel(self.root)
+        top.title("Keyboard shortcuts")
+        top.transient(self.root)
+        top.grab_set()
+        top.minsize(360, 240)
+        ui_style.configure_style(top)
+        ui_style.set_window_colors(top)
+
+        container = ttk.Frame(top, padding=str(ui_style.PADDING_MEDIUM))
+        container.pack(fill="both", expand=True)
+
+        ttk.Label(container, text="Keyboard shortcuts", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(
+            container,
+            text="Ctrl+N   New entry",
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=2)
+        ttk.Label(
+            container,
+            text="Ctrl+F   Focus search",
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=2)
+        ttk.Label(
+            container,
+            text="Ctrl+L   Lock vault now",
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=2)
+        ttk.Label(
+            container,
+            text="Ctrl+Q   Quit (lock first)",
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=2)
+        ttk.Label(
+            container,
+            text="Ctrl+C   Copy selected password",
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=2)
+
+        ttk.Button(
+            container,
+            text="Close",
+            command=lambda: _safe_destroy(top),
+        ).pack(anchor="e", pady=(ui_style.PADDING_MEDIUM, 0))
 
     # ------------------------------------------------------------------
     # Change passphrase
@@ -1037,18 +1591,19 @@ class ColdguardApp:
         top.title("Change master passphrase")
         top.transient(self.root)
         top.grab_set()
+        top.minsize(400, 200)
+        ui_style.configure_style(top)
+        ui_style.set_window_colors(top)
 
         ttk.Label(top, text="Old passphrase:").grid(row=0, column=0, padx=5, pady=5, sticky="e")
         old_var = tk.StringVar()
-        ttk.Entry(top, textvariable=old_var, show="*").grid(
-            row=0, column=1, padx=5, pady=5, sticky="we"
-        )
+        old_entry = ttk.Entry(top, textvariable=old_var, show="*")
+        old_entry.grid(row=0, column=1, padx=5, pady=5, sticky="we")
 
         ttk.Label(top, text="New passphrase:").grid(row=1, column=0, padx=5, pady=5, sticky="e")
         new_var = tk.StringVar()
-        ttk.Entry(top, textvariable=new_var, show="*").grid(
-            row=1, column=1, padx=5, pady=5, sticky="we"
-        )
+        new_entry = ttk.Entry(top, textvariable=new_var, show="*")
+        new_entry.grid(row=1, column=1, padx=5, pady=5, sticky="we")
 
         ttk.Label(top, text="Repeat new passphrase:").grid(
             row=2, column=0, padx=5, pady=5, sticky="e"
@@ -1058,10 +1613,11 @@ class ColdguardApp:
             row=2, column=1, padx=5, pady=5, sticky="we"
         )
 
+        self._add_strength_meter(top, new_var, label_text="Strength")
+
         status_var = tk.StringVar()
-        ttk.Label(top, textvariable=status_var, foreground="red").grid(
-            row=3, column=0, columnspan=2, pady=5
-        )
+        status_lbl = ttk.Label(top, textvariable=status_var, foreground=ui_style.RED)
+        status_lbl.grid(row=4, column=0, columnspan=2, pady=5)
 
         def do_change() -> None:
             old = old_var.get()
@@ -1101,8 +1657,8 @@ class ColdguardApp:
             messagebox.showinfo("Passphrase changed", "Master passphrase updated. Please unlock with the new passphrase.")
             _safe_destroy(top)
 
-        ttk.Button(top, text="Change", command=do_change).grid(
-            row=4, column=1, padx=5, pady=10, sticky="e"
+        ttk.Button(top, text="Change", command=do_change, style="Accent.TButton").grid(
+            row=5, column=1, padx=5, pady=10, sticky="e"
         )
 
     # ------------------------------------------------------------------
@@ -1166,10 +1722,15 @@ def main(argv: list[str] | None = None) -> int:
         description="Coldguard — local-first password vault desktop UI.",
     )
     parser.add_argument("--vault", help="Path to an existing vault file to open.")
+    parser.add_argument(
+        "--no-assets",
+        action="store_true",
+        help="Do not load bundled icons (text-only fallback).",
+    )
     ns = parser.parse_args(argv)
 
     root = tk.Tk()
-    app = ColdguardApp(root, vault_path=ns.vault)
+    app = ColdguardApp(root, vault_path=ns.vault, no_assets=ns.no_assets)
     root.mainloop()
     return 0
 
