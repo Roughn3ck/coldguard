@@ -51,8 +51,10 @@ python3 -m venv .venv
 # Create a vault (Linux: also `sudo apt install python3-tk` for the UI)
 .venv/bin/coldguard init ~/vault.dat
 
-# Use the desktop app
+# Linux: use the desktop app
 .venv/bin/coldguard-ui --vault ~/vault.dat
+
+# Windows: download Coldguard.exe from the releases page and double-click
 
 # Or the CLI
 .venv/bin/coldguard add ~/vault.dat --site example.com --user you
@@ -61,7 +63,7 @@ python3 -m venv .venv
 .venv/bin/coldguard expiring ~/vault.dat
 ```
 
-Requirements: Python 3.11+, Linux (WSL works with WSLg). No other dependencies.
+Requirements: Python 3.11+, Linux (WSL works with WSLg). Windows: download the standalone `Coldguard.exe` from the [releases page](https://github.com/Roughn3ck/coldguard/releases) — no install needed.
 
 ## Threat model (honest limits)
 
