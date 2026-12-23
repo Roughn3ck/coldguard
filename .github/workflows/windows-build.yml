@@ -1,0 +1,43 @@
+name: Build Windows binaries
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install deps
+        run: |
+          pip install -e . pyinstaller
+      - name: Build desktop app
+        run: |
+          pyinstaller --noconfirm --clean --onefile --windowed --name Coldguard `
+            --icon src/coldguard/assets/coldguard.ico `
+            --add-data "src/coldguard/assets;coldguard/assets" `
+            src/coldguard/ui_entry.py
+      - name: Build CLI
+        run: |
+          pyinstaller --noconfirm --clean --onefile --console --name coldguard-cli `
+            src/coldguard/cli_entry.py
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: coldguard-windows
+          path: dist/*.exe
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${env:GITHUB_REF_NAME}"
+          gh release upload "$tag" dist/Coldguard.exe dist/coldguard-cli.exe --clobber
