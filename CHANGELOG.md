@@ -23,3 +23,11 @@ Milestone 4 (CSV import) completes the v1 feature set.
 - M2 pass: CLI vault commands layered on frozen core.
 - M3 pass: Tkinter desktop UI + M3.1 fix for UI process hardening and clipboard exception scrubbing.
 - M4: 91 tests passing; fuzz suite verifies malformed rows never crash and no captured output contains secret cell values.
+
+## v1.1.0 — 2026-12-24
+
+First public release, MIT licensed. v1.0.0 feature set (crypto core, CLI, desktop UI, CSV import) plus:
+
+- UI polish: dark theme, icons, styled entry list, status bar with idle-lock countdown, password strength meter, keyboard shortcuts.
+- Windows builds: standalone `Coldguard.exe` (desktop) and `coldguard-cli.exe` via GitHub Actions `windows-latest` + PyInstaller, attached to the v1.1.0 release.
+- Release engineering: CI workflow (tag-push + dispatch), public README with honest threat model.

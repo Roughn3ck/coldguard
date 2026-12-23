@@ -42,7 +42,7 @@
 ## Quick start
 
 ```bash
-git clone https://github.com/executivemind/coldguard.git
+git clone https://github.com/Roughn3ck/coldguard.git
 cd coldguard
 python3 -m venv .venv
 .venv/bin/pip install -e .
